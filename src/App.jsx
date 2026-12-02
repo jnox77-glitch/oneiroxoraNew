@@ -184,7 +184,7 @@ const PRIVATE_RE = /^(pat_afm|pat_doy|mit_afm|mit_doy|didaktra|amount|par_.*)$/;
 const NOT_STORED = new Set(["id","daily_reports","parent_password"]);
 const stable = (o) => JSON.stringify(o, (k,v)=> (v && typeof v==="object" && !Array.isArray(v)) ? Object.fromEntries(Object.keys(v).sort().map(x=>[x,v[x]])) : v);
 // Οι φωτογραφίες από τον υπολογιστή (blob:) δεν αποθηκεύονται — έρχεται σύντομα με πραγματικό ανέβασμα
-const cleanReport = (r) => { const { date, ...rest } = r; return { ...rest, media:(rest.media||[]).filter(m=>m && m.url && !String(m.url).startsWith("blob:")) }; };
+const cleanReport = (r) => { const { date, ...rest } = r; return { ...rest, media:(rest.media||[]).filter(m=>m && (m.path || (m.url && !String(m.url).startsWith("blob:")))) }; };
 function splitKid(k){
   const core={}, priv={};
   for(const [key,val] of Object.entries(k)){
@@ -223,14 +223,14 @@ async function sbLoadKids(role){
   kids.forEach(k=>{
     const { core, priv } = splitKid(k);
     const reports = new Map((k.daily_reports||[]).map(r=>[r.date, stable(cleanReport(r))]));
-    snap.set(k.id, { core:stable(core), priv:stable(priv), tmima:k.tmima, reports });
+    snap.set(k.id, { core:stable(core), priv:stable(priv), tmima:k.tmima, reports, pres:!!k.present });
   });
   return { kids, snap };
 }
 // Στέλνει στη βάση ΜΟΝΟ ό,τι άλλαξε από την τελευταία αποθήκευση
 async function sbFlushKids(kids, snap, role){
   const office = role==="admin"||role==="secretary";
-  const ins=[], upd=[], priv=[], reps=[], dels=[];
+  const ins=[], upd=[], priv=[], reps=[], dels=[], att=[];
   const next = new Map();
   const curIds = new Set();
   for(const k of kids){
@@ -245,14 +245,17 @@ async function sbFlushKids(kids, snap, role){
     if(!old) ins.push({ id:k.id, tmima:k.tmima, data:core });
     else if(old.core!==cs || old.tmima!==k.tmima) upd.push({ id:k.id, tmima:k.tmima, data:core });
     if(office && ps!=="{}" && (!old || old.priv!==ps)) priv.push({ kid_id:k.id, data:pv });
-    next.set(k.id, { core:cs, priv: office ? ps : (old?.priv ?? ps), tmima:k.tmima, reports:repMap });
+    // Ιστορικό παρουσιών: καταγράφεται κάθε αλλαγή «παρών/απών» της σημερινής ημέρας
+    if((old && !!old.pres!==!!k.present) || (!old && k.present)) att.push({ kid_id:k.id, day:TODAY, present:!!k.present, tmima:k.tmima, updated_at:new Date().toISOString() });
+    next.set(k.id, { core:cs, priv: office ? ps : (old?.priv ?? ps), tmima:k.tmima, reports:repMap, pres:!!k.present });
   }
   if(office) snap.forEach((_,id)=>{ if(!curIds.has(id)) dels.push(id); });
-  if(!ins.length && !upd.length && !priv.length && !reps.length && !dels.length) return false;
+  if(!ins.length && !upd.length && !priv.length && !reps.length && !dels.length && !att.length) return false;
   if(ins.length){ const { error } = await sb.from("kids").upsert(ins,{ onConflict:"id" }); if(error) throw error; }
   for(const u of upd){ const { error } = await sb.from("kids").update({ tmima:u.tmima, data:u.data }).eq("id",u.id); if(error) throw error; }
   if(priv.length){ const { error } = await sb.from("kids_private").upsert(priv,{ onConflict:"kid_id" }); if(error) throw error; }
   if(reps.length){ const { error } = await sb.from("daily_reports").upsert(reps,{ onConflict:"kid_id,date" }); if(error) throw error; }
+  if(att.length){ const { error } = await sb.from("attendance").upsert(att,{ onConflict:"kid_id,day" }); if(error) throw error; }
   if(dels.length){ const { error } = await sb.from("kids").delete().in("id",dels); if(error) throw error; }
   snap.clear(); next.forEach((v,k)=>snap.set(k,v));
   return true;
@@ -731,6 +734,7 @@ tbody tr:hover td { background:var(--beige); }
   -webkit-user-drag:none; user-drag:none;
   -webkit-touch-callout:none;
 }
+.media-thumb video { pointer-events:none; }
 .media-thumb-parent img {
   filter:blur(0px);
 }
@@ -953,17 +957,189 @@ const mkColor = (name) => {
   return palette[Math.abs(h)%palette.length];
 };
 
-const MEAL_OPTS = ["Έφαγε κανονικά","Έφαγε λίγο","Δεν έφαγε","Έφαγε πολύ καλά"];
-// Νέο ημερήσιο δελτίο: ο ύπνος είναι Ναι/Όχι + πεδίο σημειώσεων. Τα παλιά δελτία (π.χ. «2 ώρες») εμφανίζονται κανονικά.
-const NEW_REPORT = { prwino:"Έφαγε κανονικά", mesimeri:"Έφαγε λίγο", apogeyma:"Έφαγε κανονικά", ypnos:"Ναι", ypnos_notes:"", drastiriotita:true, proaulismos:true, mood:"😊 Χαρούμενο", notes:"" };
+// Φαγητό: Όλο / Λίγο / Καθόλου / Χ2 (τα παλιά δελτία με τις παλιές λέξεις εμφανίζονται κανονικά)
+const FOOD_OPTS = ["Όλο","Λίγο","Καθόλου","Χ2"];
+const MEAL_OPTS = FOOD_OPTS;
+const LEGACY_FOOD = { "Έφαγε κανονικά":"Όλο", "Έφαγε πολύ καλά":"Όλο", "Έφαγε λίγο":"Λίγο", "Δεν έφαγε":"Καθόλου" };
+const lgFood = (v) => LEGACY_FOOD[v] || v || "";
+const WEEK_OPTS = ["1η","2η","3η","4η","5η"];
+const NEW_REPORT = { food_week:"", prwino:"Όλο", mesimeri:"Όλο", apogeyma:"Όλο", food_notes:"", kenoseis:"Όχι", kenoseis_notes:"", ypnos:"Ναι", ypnos_notes:"", drastiriotita:true, proaulismos:true, mood:"😊 Χαρούμενο", notes:"" };
 const normReport = (r) => {
   if(!r) return { ...NEW_REPORT };
-  if(r.ypnos==="Ναι"||r.ypnos==="Όχι") return { ...NEW_REPORT, ...r };
-  const no = r.ypnos==="Δεν κοιμήθηκε";
-  return { ...NEW_REPORT, ...r, ypnos:no?"Όχι":"Ναι", ypnos_notes: r.ypnos_notes || ((no||!r.ypnos)?"":`Κοιμήθηκε ${r.ypnos}`) };
+  let base;
+  if(r.ypnos==="Ναι"||r.ypnos==="Όχι") base = { ...NEW_REPORT, ...r };
+  else {
+    const no = r.ypnos==="Δεν κοιμήθηκε";
+    base = { ...NEW_REPORT, ...r, ypnos:no?"Όχι":"Ναι", ypnos_notes: r.ypnos_notes || ((no||!r.ypnos)?"":`Κοιμήθηκε ${r.ypnos}`) };
+  }
+  return { ...base, prwino:lgFood(base.prwino), mesimeri:lgFood(base.mesimeri), apogeyma:lgFood(base.apogeyma) };
 };
 const SLEEP_OPTS = ["15 λεπτά","30 λεπτά","45 λεπτά","1 ώρα","1:15","1:30","1:45","2 ώρες","2:15","2:30","2:45","3 ώρες","Δεν κοιμήθηκε"];
 const MOOD_OPTS = ["😊 Χαρούμενο","😄 Πολύ χαρούμενο","😐 Ουδέτερο","😴 Κουρασμένο"];
+
+// ─── ΒΟΗΘΗΤΙΚΑ: ΡΥΘΜΙΣΕΙΣ, ΖΩΝΤΑΝΑ ΔΕΔΟΜΕΝΑ, ΑΡΧΕΙΑ (Storage) ─────────────────────────
+const GR_DAYS = ["Δευτέρα","Τρίτη","Τετάρτη","Πέμπτη","Παρασκευή"];
+const LOCAL_SETTINGS = {};          // μόνο για τη δοκιμαστική λειτουργία (χωρίς βάση)
+const rnd = () => Math.random().toString(36).slice(2,8);
+
+// Διαβάζει/γράφει μια ρύθμιση (π.χ. «program», «menu») από τον πίνακα app_settings
+function useSetting(key, fallback){
+  const [val,setVal] = useState(LOCAL_SETTINGS[key]!==undefined ? LOCAL_SETTINGS[key] : fallback);
+  const [ready,setReady] = useState(!sb);
+  const [tick,setTick] = useState(0);
+  useEffect(()=>{
+    if(!sb) return; let off=false;
+    (async()=>{
+      const { data, error } = await sb.from("app_settings").select("value").eq("key",key).maybeSingle();
+      if(off) return;
+      if(!error && data && data.value!=null) setVal(data.value);
+      setReady(true);
+    })();
+    return ()=>{ off=true; };
+  },[key,tick]);
+  useEffect(()=>{
+    if(!sb) return;
+    const ch = sb.channel("set-"+key+"-"+rnd()).on("postgres_changes",{event:"*",schema:"public",table:"app_settings"},()=>setTick(x=>x+1)).subscribe();
+    return ()=>{ try{ sb.removeChannel(ch); }catch{} };
+  },[key]);
+  const save = async (v) => {
+    setVal(v); LOCAL_SETTINGS[key]=v;
+    if(!sb) return;
+    const { error } = await sb.from("app_settings").upsert({ key, value:v, updated_at:new Date().toISOString() });
+    if(error) throw error;
+  };
+  return [val, save, ready];
+}
+
+// Φορτώνει γραμμές πίνακα και ξαναφορτώνει όταν κάποιος άλλος κάνει αλλαγή (ζωντανά)
+function useLiveRows(table, build, deps=[]){
+  const [rows,setRows] = useState([]);
+  const [ready,setReady] = useState(!sb);
+  const [err,setErr] = useState("");
+  const [tick,setTick] = useState(0);
+  const bref = useRef(build); bref.current = build;
+  useEffect(()=>{
+    if(!sb) return; let off=false;
+    (async()=>{
+      const out=[]; let error=null;
+      for(let from=0;;from+=1000){
+        const r = await bref.current(sb.from(table)).range(from,from+999);
+        if(r.error){ error=r.error; break; }
+        out.push(...(r.data||[]));
+        if((r.data||[]).length<1000) break;
+      }
+      if(off) return;
+      if(error) setErr(error.message||String(error)); else { setErr(""); setRows(out); }
+      setReady(true);
+    })();
+    return ()=>{ off=true; };
+  },[table,tick,...deps]);
+  useEffect(()=>{
+    if(!sb) return;
+    const ch = sb.channel("live-"+table+"-"+rnd()).on("postgres_changes",{event:"*",schema:"public",table},()=>setTick(x=>x+1)).subscribe();
+    const vis = () => { if(document.visibilityState==="visible") setTick(x=>x+1); };
+    document.addEventListener("visibilitychange",vis);
+    return ()=>{ document.removeEventListener("visibilitychange",vis); try{ sb.removeChannel(ch); }catch{} };
+  },[table]);
+  return { rows, setRows, ready, err, reload:()=>setTick(x=>x+1) };
+}
+
+// Προσωρινοί σύνδεσμοι (1 ώρα) για τα ιδιωτικά αρχεία
+const URL_CACHE = new Map();
+async function signPaths(paths){
+  if(!sb) return {};
+  const now = Date.now();
+  const need = [...new Set(paths)].filter(p=>{ const c=URL_CACHE.get(p); return p && !(c && c.exp>now+60000); });
+  if(need.length){
+    const { data } = await sb.storage.from("media").createSignedUrls(need, 3600);
+    (data||[]).forEach(d=>{ if(d && d.signedUrl && d.path) URL_CACHE.set(d.path,{ url:d.signedUrl, exp:now+3600000 }); });
+  }
+  const out = {}; paths.forEach(p=>{ const c=URL_CACHE.get(p); if(c) out[p]=c.url; });
+  return out;
+}
+function useSignedUrls(paths){
+  const key = (paths||[]).filter(Boolean).join("|");
+  const [m,setM] = useState({});
+  useEffect(()=>{
+    let off=false; const list=(paths||[]).filter(Boolean);
+    if(!list.length){ setM({}); return; }
+    signPaths(list).then(r=>{ if(!off) setM(r); }).catch(()=>{});
+    return ()=>{ off=true; };
+  },[key]);
+  return m;
+}
+
+// Συμπίεση φωτογραφίας πριν το ανέβασμα (μέγιστο 1600px) — γρηγορότερο και φθηνότερο
+async function prepareImage(file){
+  if(!file.type.startsWith("image/")) return file;
+  let url="";
+  try{
+    url = URL.createObjectURL(file);
+    const img = await new Promise((res,rej)=>{ const i=new Image(); i.onload=()=>res(i); i.onerror=rej; i.src=url; });
+    const max=1600; const s=Math.min(1, max/Math.max(img.naturalWidth||img.width, img.naturalHeight||img.height));
+    const w=Math.max(1,Math.round((img.naturalWidth||img.width)*s)), h=Math.max(1,Math.round((img.naturalHeight||img.height)*s));
+    const c=document.createElement("canvas"); c.width=w; c.height=h;
+    c.getContext("2d").drawImage(img,0,0,w,h);
+    const blob = await new Promise(r=>c.toBlob(r,"image/jpeg",0.82));
+    return blob && blob.size>0 ? blob : file;
+  }catch{ return file; }
+  finally{ if(url) URL.revokeObjectURL(url); }
+}
+// Ανεβάζει ένα αρχείο στον ιδιωτικό χώρο «media». Επιστρέφει {path,name,type}
+async function uploadMedia(folder, file){
+  const isVideo = (file.type||"").startsWith("video/");
+  if(file.size>50*1024*1024) throw new Error("Το αρχείο είναι πολύ μεγάλο (μέχρι 50MB).");
+  if(!sb) return { url:URL.createObjectURL(file), name:file.name, type:isVideo?"video":"image" };   // δοκιμαστική λειτουργία
+  let blob=file, ext;
+  if(isVideo) ext=(file.name.split(".").pop()||"mp4").toLowerCase().replace(/[^a-z0-9]/g,"")||"mp4";
+  else { blob = await prepareImage(file); ext = blob===file ? ((file.name.split(".").pop()||"jpg").toLowerCase().replace(/[^a-z0-9]/g,"")||"jpg") : "jpg"; }
+  const path = `${folder}/${Date.now().toString(36)}${rnd()}.${ext}`;
+  const { error } = await sb.storage.from("media").upload(path, blob, { contentType: blob.type||file.type||"application/octet-stream", upsert:false });
+  if(error) throw error;
+  return { path, name:file.name, type:isVideo?"video":"image" };
+}
+const removeMediaFile = async (path) => { if(sb && path) { try{ await sb.storage.from("media").remove([path]); }catch{} } };
+
+// Μικρογραφία αρχείου — μόνο προβολή (χωρίς λήψη/δεξί κλικ)
+function SecureMedia({ m, url, onOpen, onRemove, label="🔒 Μόνο ιδ. προβολή" }){
+  const src = url || m.url;
+  const stop = e=>e.preventDefault();
+  return (
+    <div className="media-thumb" onContextMenu={stop} onDragStart={stop} style={{cursor:onOpen?"pointer":"default"}} onClick={()=>onOpen&&onOpen()}>
+      {!src ? <div style={{fontSize:22,opacity:.5}}>⏳</div>
+        : m.type==="video" ? <video src={src} muted playsInline preload="metadata" controlsList="nodownload noplaybackrate" disablePictureInPicture draggable="false" style={{width:"100%",height:"100%",objectFit:"cover"}}/>
+        : <img src={src} alt="" draggable="false" loading="lazy"/>}
+      {m.type==="video" && <div style={{position:"absolute",inset:0,display:"flex",alignItems:"center",justifyContent:"center",fontSize:30,color:"#fff",textShadow:"0 1px 6px rgba(0,0,0,.6)",pointerEvents:"none"}}>▶</div>}
+      <div className="media-protect" onContextMenu={stop}/>
+      <div className="no-dl">{label}</div>
+      {onRemove && <button type="button" onClick={e=>{e.stopPropagation();onRemove();}} title="Αφαίρεση" style={{position:"absolute",top:4,right:4,zIndex:5,width:24,height:24,borderRadius:12,border:"none",background:"rgba(0,0,0,.65)",color:"#fff",cursor:"pointer",fontSize:13,lineHeight:"24px",padding:0}}>✕</button>}
+    </div>
+  );
+}
+// Μεγάλη προβολή (μόνο εικόνα/βίντεο, χωρίς λήψη)
+function Lightbox({ items, index, urls, onClose, onIndex }){
+  const m = items[index]; if(!m) return null;
+  const src = (m.path && urls[m.path]) || m.url;
+  const stop = e=>e.preventDefault();
+  useEffect(()=>{
+    const k = e=>{ if(e.key==="Escape") onClose(); if(e.key==="ArrowRight"&&index<items.length-1) onIndex(index+1); if(e.key==="ArrowLeft"&&index>0) onIndex(index-1); };
+    window.addEventListener("keydown",k); return ()=>window.removeEventListener("keydown",k);
+  },[index,items.length]);
+  return (
+    <div className="modal-bg" style={{zIndex:400,background:"rgba(0,0,0,.88)"}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <button className="modal-close" style={{position:"fixed",top:14,right:14,background:"#fff",zIndex:2}} onClick={onClose}>✕</button>
+      {index>0 && <button className="btn btn-ghost" style={{position:"fixed",left:10,top:"50%",background:"#fff",zIndex:2}} onClick={()=>onIndex(index-1)}>‹</button>}
+      {index<items.length-1 && <button className="btn btn-ghost" style={{position:"fixed",right:10,top:"50%",background:"#fff",zIndex:2}} onClick={()=>onIndex(index+1)}>›</button>}
+      <div style={{maxWidth:"94vw",maxHeight:"88vh",position:"relative",display:"flex",flexDirection:"column",alignItems:"center",gap:8}} onContextMenu={stop}>
+        {!src ? <div style={{color:"#fff"}}>Φόρτωση…</div>
+          : m.type==="video" ? <video src={src} controls controlsList="nodownload noplaybackrate" disablePictureInPicture onContextMenu={stop} style={{maxWidth:"94vw",maxHeight:"80vh",borderRadius:10}}/>
+          : <img src={src} alt="" draggable="false" onContextMenu={stop} onDragStart={stop} style={{maxWidth:"94vw",maxHeight:"80vh",borderRadius:10,userSelect:"none",WebkitUserSelect:"none"}}/>}
+        {m.caption && <div style={{color:"#fff",fontSize:14,textAlign:"center"}}>{m.caption}</div>}
+        <div style={{color:"#fff",fontSize:11,opacity:.8}}>🔒 Μόνο ιδιωτική προβολή — απαγορεύεται η λήψη και η κοινοποίηση</div>
+      </div>
+    </div>
+  );
+}
 
 // ─── ΕΙΚΟΝΙΔΙΑ (καθαρά γραμμικά, ίδιο στυλ παντού) ──────────────────────────────
 const ICON_PATHS = {
@@ -1036,6 +1212,7 @@ function Login({onLogin, users}) {
   const [err,setErr] = useState("");
   const [busy,setBusy] = useState(false);
   const [remember,setRemember] = useState(()=>sGet("localStorage",REMEMBER_KEY)==="1");
+  const [forgot,setForgot] = useState(false);
 
   const go = async () => {
     if(busy) return;
@@ -1083,6 +1260,65 @@ function Login({onLogin, users}) {
           <span style={{fontSize:13,fontWeight:500,color:"var(--text2)"}}>Να με θυμάσαι σε αυτή τη συσκευή</span>
         </div>
         <button className="lbtn" onClick={go} disabled={busy} style={busy?{opacity:.7,cursor:"wait"}:undefined}>{busy?"Σύνδεση…":"Σύνδεση"}</button>
+        <div style={{textAlign:"center",marginTop:14}}>
+          <span onClick={()=>setForgot(!forgot)} style={{fontSize:13,color:"var(--green)",cursor:"pointer",textDecoration:"underline"}}>Ξέχασα τον κωδικό μου</span>
+        </div>
+        {forgot && (
+          <div style={{marginTop:12,background:"var(--beige)",borderRadius:12,padding:"12px 14px",fontSize:13,color:"var(--text2)",lineHeight:1.6}}>
+            Επικοινωνήστε με τη <strong>Γραμματεία της Ονειροχώρας</strong>. Θα σας δώσουν έναν <strong>νέο προσωρινό κωδικό</strong>.
+            Μόλις συνδεθείτε, αλλάξτε τον σε δικό σας από το κουμπί <strong>«🔑 Αλλαγή κωδικού»</strong>.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+// ─── ΑΛΛΑΓΗ ΚΩΔΙΚΟΥ (όλοι οι χρήστες, για τον δικό τους λογαριασμό) ───────────────────────
+function ChangePassword({user, onClose}) {
+  const [cur,setCur]=useState(""), [n1,setN1]=useState(""), [n2,setN2]=useState("");
+  const [busy,setBusy]=useState(false), [err,setErr]=useState(""), [ok,setOk]=useState(false);
+  const go = async ()=>{
+    setErr("");
+    if(DEMO){ setErr("Στη δοκιμαστική λειτουργία δεν αλλάζουν κωδικοί."); return; }
+    if(!cur){ setErr("Γράψτε τον τωρινό κωδικό σας."); return; }
+    if(n1.length<8){ setErr("Ο νέος κωδικός πρέπει να έχει τουλάχιστον 8 χαρακτήρες."); return; }
+    if(n1!==n2){ setErr("Οι δύο νέοι κωδικοί δεν ταιριάζουν."); return; }
+    if(n1===cur){ setErr("Ο νέος κωδικός πρέπει να είναι διαφορετικός από τον τωρινό."); return; }
+    setBusy(true);
+    try{
+      const chk = await sb.auth.signInWithPassword({ email:emailOf(user.username), password:cur });
+      if(chk.error){ setErr("Ο τωρινός κωδικός δεν είναι σωστός."); setBusy(false); return; }
+      const { error } = await sb.auth.updateUser({ password:n1 });
+      if(error){ setErr(/same|different/i.test(error.message||"")?"Ο νέος κωδικός πρέπει να είναι διαφορετικός.":"Δεν άλλαξε ο κωδικός: "+error.message); setBusy(false); return; }
+      setOk(true);
+    }catch(e){ setErr("Δεν άλλαξε ο κωδικός: "+(e.message||e)); }
+    setBusy(false);
+  };
+  return (
+    <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="modal" style={{maxWidth:420}}>
+        <div className="modal-title">🔑 Αλλαγή κωδικού<button className="modal-close" onClick={onClose}>✕</button></div>
+        {ok ? (
+          <div style={{textAlign:"center",padding:"10px 0 4px"}}>
+            <div style={{fontSize:40,marginBottom:8}}>✅</div>
+            <div style={{fontWeight:600,marginBottom:6}}>Ο κωδικός σας άλλαξε!</div>
+            <div style={{fontSize:13,color:"var(--text3)",marginBottom:14}}>Την επόμενη φορά συνδεθείτε με τον νέο κωδικό.</div>
+            <button className="btn btn-primary" onClick={onClose}>Εντάξει</button>
+          </div>
+        ) : (
+          <>
+            {err && <div className="lerr" style={{marginBottom:12}}><Ico n="alert" s={16}/>{err}</div>}
+            <div className="fgroup"><label className="flabel">Τωρινός κωδικός</label><input className="finput" type="password" value={cur} onChange={e=>setCur(e.target.value)} autoComplete="current-password"/></div>
+            <div className="fgroup"><label className="flabel">Νέος κωδικός (τουλάχιστον 8 χαρακτήρες)</label><input className="finput" type="password" value={n1} onChange={e=>setN1(e.target.value)} autoComplete="new-password"/></div>
+            <div className="fgroup"><label className="flabel">Νέος κωδικός ξανά</label><input className="finput" type="password" value={n2} onChange={e=>setN2(e.target.value)} onKeyDown={e=>e.key==="Enter"&&go()} autoComplete="new-password"/></div>
+            <div style={{display:"flex",gap:10}}>
+              <button className="btn btn-primary" style={{flex:1}} onClick={go} disabled={busy}>{busy?"Αλλαγή…":"Αλλαγή κωδικού"}</button>
+              <button className="btn btn-ghost" onClick={onClose}>Ακύρωση</button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -1890,6 +2126,77 @@ function ParastatikoPar({label, icon, color, colorLight, user, selId, subcats, s
 }
 
 // ─── ΠΑΙΔΙΑ & ΦΑΚΕΛΟΙ ───────────────────────────────────────────────────────
+
+// ─── ΑΙΤΗΣΗ ΠΑΡΑΔΟΣΗΣ–ΠΑΡΑΛΑΒΗΣ (πρόσωπα που επιτρέπεται να παραλαμβάνουν το παιδί, με ταυτότητες) ───
+const escHtml = (s)=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function printPickup(kid, persons, blank){
+  const rows = blank ? Array.from({length:6},()=>({})) : (persons&&persons.length?persons:Array.from({length:3},()=>({})));
+  const kname = blank ? "" : kid.name;
+  const tm = blank ? "" : tmName(kid.tmima);
+  const parent = blank ? "" : [kid.pat_name,kid.mit_name].filter(Boolean).join(" / ");
+  const html = `<!doctype html><html lang="el"><head><meta charset="utf-8"><title>Αίτηση Παράδοσης–Παραλαβής</title>
+<style>body{font-family:Arial,Helvetica,sans-serif;margin:30px;color:#222;font-size:14px}h1{font-size:19px;text-align:center;margin:0 0 4px}h2{font-size:14px;text-align:center;font-weight:normal;margin:0 0 20px;color:#555}
+table{width:100%;border-collapse:collapse;margin:14px 0}th,td{border:1px solid #444;padding:8px;text-align:left;height:26px}th{background:#f1f1f1;font-size:13px}
+.l{margin:7px 0}.sig{display:flex;justify-content:space-between;margin-top:50px}.sig div{width:45%;border-top:1px solid #222;padding-top:6px;text-align:center;font-size:13px}
+.small{font-size:12px;color:#444;line-height:1.5;margin-top:14px}</style></head><body>
+<h1>ΟΝΕΙΡΟΧΩΡΑ — Βρεφονηπιακός Σταθμός</h1><h2>ΑΙΤΗΣΗ ΠΑΡΑΔΟΣΗΣ – ΠΑΡΑΛΑΒΗΣ ΝΗΠΙΟΥ</h2>
+<div class="l"><b>Παιδί:</b> ${escHtml(kname)||"............................................................"} &nbsp; <b>Τμήμα:</b> ${escHtml(tm)||"......................"}</div>
+<div class="l"><b>Γονέας / Κηδεμόνας:</b> ${escHtml(parent)||"............................................................"}</div>
+<p class="l">Δηλώνω ότι εξουσιοδοτώ τα παρακάτω πρόσωπα να παραδίδουν και να παραλαμβάνουν το παιδί μου από τον σταθμό. Τα πρόσωπα αυτά θα επιδεικνύουν το δελτίο αστυνομικής τους ταυτότητας κατά την παραλαβή.</p>
+<table><thead><tr><th style="width:30px">#</th><th>Ονοματεπώνυμο</th><th>Σχέση με το παιδί</th><th>Αρ. Ταυτότητας</th><th>Τηλέφωνο</th></tr></thead><tbody>
+${rows.map((p,i)=>`<tr><td>${i+1}</td><td>${escHtml(p.name)}</td><td>${escHtml(p.relation)}</td><td>${escHtml(p.id_number)}</td><td>${escHtml(p.phone)}</td></tr>`).join("")}
+</tbody></table>
+<div class="small">Οι αλλαγές στη λίστα των εξουσιοδοτημένων προσώπων γίνονται μόνο γραπτώς από τον γονέα/κηδεμόνα. Τα προσωπικά δεδομένα τηρούνται σύμφωνα με τον Κανονισμό GDPR (ΕΕ 2016/679) και τον Ν. 4624/2019, αποκλειστικά για την ασφαλή παραλαβή του παιδιού.</div>
+<div class="l" style="margin-top:20px"><b>Ημερομηνία:</b> ${blank||!kid.pickup_date?"....... / ....... / ..........":escHtml(new Date(kid.pickup_date+"T12:00:00").toLocaleDateString("el-GR"))}</div>
+<div class="sig"><div>Ο/Η Γονέας – Κηδεμόνας<br/>(υπογραφή)</div><div>Για τον σταθμό<br/>(υπογραφή – σφραγίδα)</div></div>
+<script>window.onload=function(){window.print()}</script></body></html>`;
+  const w = window.open("","_blank");
+  if(!w){ alert("Το πρόγραμμα περιήγησης μπλόκαρε το νέο παράθυρο. Επιτρέψτε τα αναδυόμενα παράθυρα και δοκιμάστε ξανά."); return; }
+  w.document.open(); w.document.write(html); w.document.close();
+}
+function PickupTab({kid, canEdit, onSave}) {
+  const init = ()=> (kid.pickup_persons||[]).map(p=>({...p}));
+  const [rows,setRows] = useState(init);
+  const [date,setDate] = useState(kid.pickup_date||"");
+  const [dirty,setDirty] = useState(false);
+  const upd = (i,k,v)=>{ setRows(rows.map((r,j)=>j===i?{...r,[k]:v}:r)); setDirty(true); };
+  const clean = ()=>rows.map(r=>({ name:(r.name||"").trim(), relation:(r.relation||"").trim(), id_number:(r.id_number||"").trim(), phone:(r.phone||"").trim() })).filter(r=>r.name||r.id_number);
+  const save = ()=>{ const c=clean(); setRows(c); onSave(c,date); setDirty(false); };
+  return (
+    <div>
+      <div style={{background:"var(--beige)",borderRadius:10,padding:"10px 14px",marginBottom:12,fontSize:12,color:"var(--text2)",lineHeight:1.6}}>
+        Εδώ καταγράφονται τα πρόσωπα που επιτρέπεται να παραλαμβάνουν το παιδί, με τον αριθμό ταυτότητάς τους. Η δασκάλα του τμήματος τα βλέπει για να τα ελέγχει στην παραλαβή.
+      </div>
+      {rows.length===0 && <div style={{textAlign:"center",padding:"18px 8px",color:"var(--text3)",fontSize:13}}>Δεν έχουν καταχωρηθεί εξουσιοδοτημένα πρόσωπα.</div>}
+      {rows.map((r,i)=>(
+        <div key={i} style={{display:"grid",gridTemplateColumns:"2fr 1.2fr 1.2fr 1.2fr auto",gap:8,marginBottom:8,alignItems:"center"}}>
+          {canEdit ? <>
+            <input className="finput" placeholder="Ονοματεπώνυμο" value={r.name||""} onChange={e=>upd(i,"name",e.target.value)}/>
+            <input className="finput" placeholder="Σχέση (π.χ. Γιαγιά)" value={r.relation||""} onChange={e=>upd(i,"relation",e.target.value)}/>
+            <input className="finput" placeholder="Αρ. ταυτότητας" value={r.id_number||""} onChange={e=>upd(i,"id_number",e.target.value)}/>
+            <input className="finput" placeholder="Τηλέφωνο" value={r.phone||""} onChange={e=>upd(i,"phone",e.target.value)}/>
+            <button className="btn btn-danger btn-sm" onClick={()=>{ setRows(rows.filter((_,j)=>j!==i)); setDirty(true); }} title="Αφαίρεση">✕</button>
+          </> : <>
+            <div style={{fontWeight:600}}>{r.name}</div><div>{r.relation}</div><div>🪪 {r.id_number||"—"}</div><div>{r.phone}</div><div/>
+          </>}
+        </div>
+      ))}
+      {canEdit && (
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginTop:8}}>
+          <button className="btn btn-ghost btn-sm" onClick={()=>{ setRows([...rows,{name:"",relation:"",id_number:"",phone:""}]); setDirty(true); }}>+ Προσθήκη προσώπου</button>
+          <label style={{fontSize:12,color:"var(--text3)",marginLeft:"auto"}}>Ημερομηνία αίτησης: <input type="date" className="finput" value={date} onChange={e=>{setDate(e.target.value);setDirty(true);}} style={{width:160,display:"inline-block"}}/></label>
+          <button className="btn btn-primary btn-sm" onClick={save} disabled={!dirty}>💾 Αποθήκευση</button>
+        </div>
+      )}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:14,paddingTop:12,borderTop:"1px solid var(--beige3)"}}>
+        <button className="btn btn-ghost btn-sm" onClick={()=>printPickup({...kid,pickup_date:date},clean(),false)}>🖨️ Εκτύπωση αίτησης</button>
+        <button className="btn btn-ghost btn-sm" onClick={()=>printPickup(kid,[],true)}>📄 Κενό έντυπο</button>
+      </div>
+      {dirty && canEdit && <div style={{fontSize:11,color:"#B45309",marginTop:8}}>⚠️ Υπάρχουν αλλαγές που δεν έχουν αποθηκευτεί.</div>}
+    </div>
+  );
+}
+
 function Paidia({user, kids, setKids, onCreateParent, onDeleteKid}) {
   const [search,setSearch] = useState("");
   const [ft,setFt] = useState("all");
@@ -1942,12 +2249,19 @@ function Paidia({user, kids, setKids, onCreateParent, onDeleteKid}) {
   const [msgText,setMsgText] = useState("");
 
   const getSurname = (name) => (name||"").trim().split(" ").slice(1).join(" ") || name;
+  const [sortBy,setSortBy] = useState(()=>sGet("localStorage","oneiro_sort")||"first");
+  const changeSort = (v)=>{ setSortBy(v); sSet("localStorage","oneiro_sort",v); };
+  const cmp = (x,y)=>String(x||"").localeCompare(String(y||""),"el",{sensitivity:"base"});
+  const firstName = (n)=>(n||"").trim().split(/\s+/)[0]||"";
+  const sorter = sortBy==="surname" ? (a,b)=>cmp(getSurname(a.name),getSurname(b.name))||cmp(firstName(a.name),firstName(b.name))
+    : sortBy==="tmima" ? (a,b)=>cmp(tmName(a.tmima),tmName(b.tmima))||cmp(firstName(a.name),firstName(b.name))
+    : (a,b)=>cmp(firstName(a.name),firstName(b.name))||cmp(getSurname(a.name),getSurname(b.name));
 
   const filt = kids.filter(c=>{
     const s=search.toLowerCase();
     return (c.name.toLowerCase().includes(s)||(c.pat_name||"").toLowerCase().includes(s)||(c.mit_name||"").toLowerCase().includes(s))
       && (ft==="all"||c.tmima===ft);
-  }).sort((a,b)=>getSurname(a.name).localeCompare(getSurname(b.name),"el"));
+  }).sort(sorter);
 
   const saveKid = async () => {
     const t = TMIMATA.find(t=>t.id===form.tmima);
@@ -2056,6 +2370,11 @@ function Paidia({user, kids, setKids, onCreateParent, onDeleteKid}) {
         <select className="select" value={ft} onChange={e=>setFt(e.target.value)}>
           <option value="all">Όλα τα τμήματα</option>
           {TMIMATA.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
+        </select>
+        <select className="select" value={sortBy} onChange={e=>changeSort(e.target.value)} title="Σειρά εμφάνισης">
+          <option value="first">Σειρά: Α–Ω κατά Όνομα</option>
+          <option value="surname">Σειρά: Α–Ω κατά Επώνυμο</option>
+          <option value="tmima">Σειρά: Ανά τμήμα</option>
         </select>
         {(user.role==="admin"||user.role==="secretary")&&(
           <button className="btn btn-primary" onClick={()=>{setShowAdd(true);setAddStep(1);setForm(emptyForm);setEditMode(false);}}>+ Νέο παιδί</button>
@@ -2546,6 +2865,7 @@ function Paidia({user, kids, setKids, onCreateParent, onDeleteKid}) {
                 {k:"epafes",  l:"📞 Επαφές"},
                 {k:"iatrika", l:"🏥 Ιατρικό"},
                 {k:"oikon",   l:"💼 Οικονομικά"},
+                {k:"paradosi", l:"🚪 Παράδοση/Παραλαβή"},
                 {k:"eggrafa", l:"📁 Έγγραφα"},
               ].map(({k,l})=>(
                 <button key={k} className={`tab ${ctab===k?"active":""}`} onClick={()=>setCtab(k)}>{l}</button>
@@ -2719,6 +3039,12 @@ function Paidia({user, kids, setKids, onCreateParent, onDeleteKid}) {
               </div>
             )}
 
+            {/* Tab: ΠΑΡΑΔΟΣΗ / ΠΑΡΑΛΑΒΗ */}
+            {ctab==="paradosi"&&(
+              <PickupTab key={sel.id} kid={sel} canEdit={user.role==="admin"||user.role==="secretary"}
+                onSave={(persons,date)=>{ setKids(prev=>prev.map(c=>c.id===sel.id?{...c,pickup_persons:persons,pickup_date:date}:c)); setSel(s=>s?{...s,pickup_persons:persons,pickup_date:date}:s); }}/>
+            )}
+
             {/* Tab: ΕΓΓΡΑΦΑ */}
             {ctab==="eggrafa"&&(
               <div>
@@ -2842,24 +3168,67 @@ function Parousies({user, kids, setKids}) {
 // ─── ΗΜΕΡΗΣΙΟ ΔΕΛΤΙΟ ─────────────────────────────────────────────────────────
 function Deltion({user, kids, setKids}) {
   const isStaffAll = user.role==="admin"||user.role==="secretary";
-  const myT = user.tmima_id||user.tmima_id;
   const [tmimaFilter, setTmimaFilter] = useState(isStaffAll ? "all" : (user.tmima_id||""));
   const [sk,setSk] = useState(null);
   const [form,setForm] = useState({ ...NEW_REPORT });
   const [ml,setMl] = useState([]);
+  const [busy,setBusy] = useState(false);
+  const [lb,setLb] = useState(-1);
+  const freshRef = useRef([]), removedRef = useRef([]);
   const fr = useRef();
+  const [menu] = useSetting("menu", null);
+  const urls = useSignedUrls(ml.map(m=>m.path));
 
   const myKids = kids.filter(c=>{
     if(isStaffAll) return tmimaFilter==="all" || c.tmima===tmimaFilter;
     return c.tmima===user.tmima_id;
   });
 
-  const save=()=>{
+  const openKid = (c)=>{
+    const r=(c.daily_reports||[]).find(r=>r.date===TODAY);
+    const f=normReport(r);
+    if(!r){ const w=menuInfoFor(menu,TODAY).week; if(w) f.food_week=`${w}η`; }
+    setSk(c); setForm(f); setMl(r?.media ? [...r.media] : []);
+    freshRef.current=[]; removedRef.current=[]; setBusy(false); setLb(-1);
+  };
+  const closeForm = async ()=>{
+    const orphans = freshRef.current.slice(); freshRef.current=[]; removedRef.current=[];
+    setSk(null);
+    for(const p of orphans) await removeMediaFile(p);
+  };
+  const save=async()=>{
+    if(busy){ alert("Περιμένετε να ολοκληρωθεί το ανέβασμα των αρχείων."); return; }
     const rep={date:TODAY,...form,media:ml};
     setKids(kids.map(c=>c.id===sk.id?{...c,daily_reports:[rep,...(c.daily_reports||[]).filter(r=>r.date!==TODAY)]}:c));
-    alert("✅ Δελτίο αποθηκεύτηκε!");setSk(null);
+    const gone = removedRef.current.slice(); freshRef.current=[]; removedRef.current=[];
+    setSk(null);
+    for(const p of gone) await removeMediaFile(p);
+    alert("✅ Δελτίο αποθηκεύτηκε!");
   };
-  const hf=(e)=>{const f=e.target.files[0];if(f){const url=URL.createObjectURL(f);setMl([...ml,{url,name:f.name,type:f.type.startsWith("video")?"video":"image"}]);}};
+  const hf = async (e)=>{
+    const files=[...(e.target.files||[])]; e.target.value="";
+    if(!files.length||!sk) return;
+    setBusy(true);
+    const added=[]; const errs=[];
+    for(const f of files){
+      try{
+        const m = await uploadMedia(`reports/${sk.id}`, f);
+        if(m.path) freshRef.current.push(m.path);
+        added.push(m);
+      }catch(er){ errs.push(`${f.name}: ${er.message||er}`); }
+    }
+    setMl(cur=>[...cur,...added]); setBusy(false);
+    if(errs.length) alert("Δεν ανέβηκαν:\n"+errs.join("\n"));
+  };
+  const removeMedia = (i)=>{
+    const m=ml[i]; if(!m) return;
+    if(m.path){
+      if(freshRef.current.includes(m.path)){ freshRef.current=freshRef.current.filter(p=>p!==m.path); removeMediaFile(m.path); }
+      else removedRef.current.push(m.path);
+    }
+    setMl(ml.filter((_,j)=>j!==i));
+  };
+  const Pills = ({k,opts,labels}) => <div className="pill-row">{opts.map(o=><div key={o} className={`pill ${form[k]===o?"sel":""}`} onClick={()=>setForm({...form,[k]:o})}>{labels?labels[o]:o}</div>)}</div>;
 
   return (
     <div className="page-in">
@@ -2885,7 +3254,7 @@ function Deltion({user, kids, setKids}) {
             const has=(c.daily_reports||[]).some(r=>r.date===TODAY);
             const t = TMIMATA.find(t=>t.id===c.tmima);
             return (
-              <div key={c.id} onClick={()=>{setSk(c);const r=(c.daily_reports||[]).find(r=>r.date===TODAY);setForm(normReport(r));setMl([]);}}
+              <div key={c.id} onClick={()=>openKid(c)}
                 style={{padding:14,borderRadius:12,border:`1.5px solid ${has?"#34D399":"var(--beige3)"}`,background:has?"#F0FDF4":"var(--white)",cursor:"pointer",textAlign:"center",transition:"all .15s"}}>
                 <div style={{fontSize:26}}>{has?"✅":"📝"}</div>
                 <div style={{fontWeight:600,fontSize:12,marginTop:7}}>{c.name}</div>
@@ -2899,18 +3268,27 @@ function Deltion({user, kids, setKids}) {
       </div>
 
       {sk&&(
-        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setSk(null)}>
+        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&closeForm()}>
           <div className="modal modal-lg">
-            <div className="modal-title">📝 Δελτίο — {sk.name}<button className="modal-close" onClick={()=>setSk(null)}>✕</button></div>
+            <div className="modal-title">📝 Δελτίο — {sk.name}<button className="modal-close" onClick={closeForm}>✕</button></div>
             <div style={{fontSize:12,color:"var(--text3)",marginBottom:16}}>📅 {todayGR}</div>
 
             <div className="section-hd"><Ico n="utensils" s={16}/>Φαγητό</div>
+            <div style={{marginBottom:14}}>
+              <div style={{fontSize:12,fontWeight:600,color:"var(--text2)",marginBottom:7}}>🗓️ Εβδομάδα φαγητού</div>
+              <div className="pill-row">{WEEK_OPTS.map(o=><div key={o} className={`pill ${form.food_week===o?"sel":""}`} onClick={()=>setForm({...form,food_week:form.food_week===o?"":o})}>{o}</div>)}</div>
+            </div>
             {[["prwino","Πρωινό 🌅"],["mesimeri","Μεσημεριανό ☀️"],["apogeyma","Απογευματινό 🌇"]].map(([k,l])=>(
               <div key={k} style={{marginBottom:14}}>
                 <div style={{fontSize:12,fontWeight:600,color:"var(--text2)",marginBottom:7}}>{l}</div>
-                <div className="pill-row">{MEAL_OPTS.map(o=><div key={o} className={`pill ${form[k]===o?"sel":""}`} onClick={()=>setForm({...form,[k]:o})}>{o}</div>)}</div>
+                <Pills k={k} opts={FOOD_OPTS}/>
               </div>
             ))}
+            <textarea className="finput" rows={2} placeholder="Σημειώσεις φαγητού (π.χ. δεν ήθελε το ψάρι, ζήτησε κι άλλο φρούτο)..." value={form.food_notes||""} onChange={e=>setForm({...form,food_notes:e.target.value})} style={{marginBottom:16,resize:"vertical",width:"100%"}}/>
+
+            <div className="section-hd"><Ico n="clipboard" s={16}/>Κενώσεις</div>
+            <div className="pill-row" style={{marginBottom:10}}>{["Ναι","Όχι"].map(o=><div key={o} className={`pill ${form.kenoseis===o?"sel":""}`} onClick={()=>setForm({...form,kenoseis:o})}>{o==="Ναι"?"✅ ΝΑΙ":"❌ ΟΧΙ"}</div>)}</div>
+            <textarea className="finput" rows={2} placeholder="Σημειώσεις κενώσεων (π.χ. 2 φορές, μαλακές)..." value={form.kenoseis_notes||""} onChange={e=>setForm({...form,kenoseis_notes:e.target.value})} style={{marginBottom:16,resize:"vertical",width:"100%"}}/>
 
             <div className="section-hd"><Ico n="moon" s={16}/>Ύπνος</div>
             <div className="pill-row" style={{marginBottom:10}}>{["Ναι","Όχι"].map(o=><div key={o} className={`pill ${form.ypnos===o?"sel":""}`} onClick={()=>setForm({...form,ypnos:o})}>{o==="Ναι"?"😴 Ναι, κοιμήθηκε":"🙂 Όχι"}</div>)}</div>
@@ -2936,29 +3314,150 @@ function Deltion({user, kids, setKids}) {
             <textarea className="finput" rows={4} placeholder="π.χ. Τελειώνουν οι πάνες, Καλή διάθεση σήμερα, Έχει κρυολόγημα..." value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})} style={{marginBottom:16,resize:"vertical",width:"100%"}}/>
 
             <div className="section-hd"><Ico n="camera" s={16}/>Φωτογραφίες & Βίντεο</div>
-            <div className="media-drop" onClick={()=>fr.current.click()}>
-              <div style={{fontSize:28,marginBottom:6}}>📷</div>
-              <div style={{fontWeight:600,fontSize:13}}>Κλικ για ανέβασμα</div>
+            <div className="media-drop" onClick={()=>!busy&&fr.current.click()}>
+              <div style={{fontSize:28,marginBottom:6}}>{busy?"⏳":"📷"}</div>
+              <div style={{fontWeight:600,fontSize:13}}>{busy?"Ανεβαίνουν τα αρχεία… περιμένετε":"Πατήστε για να προσθέσετε φωτογραφίες ή βίντεο"}</div>
               <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>⚠️ Οι γονείς μπορούν μόνο να τα βλέπουν</div>
-              <input ref={fr} type="file" accept="image/*,video/*" style={{display:"none"}} onChange={hf}/>
+              <input ref={fr} type="file" multiple accept="image/*,video/*" style={{display:"none"}} onChange={hf}/>
             </div>
             {ml.length>0&&(
-              <div className="media-grid" style={{marginTop:10}}
-                onContextMenu={e=>e.preventDefault()}>
-                {ml.map((m,i)=>(
-                  <div key={i} className="media-thumb" onContextMenu={e=>e.preventDefault()}>
-                    {m.type==="image"?<img src={m.url} alt="" draggable="false"/>:<div style={{fontSize:32}}>🎬</div>}
-                    <div className="media-protect" onContextMenu={e=>e.preventDefault()}/>
-                    <div className="no-dl">🔒 Μόνο ιδ. προβολή</div>
-                    <div className="no-dl-hover">🚫 Χωρίς λήψη</div>
-                  </div>
-                ))}
+              <div className="media-grid" style={{marginTop:10}} onContextMenu={e=>e.preventDefault()}>
+                {ml.map((m,i)=><SecureMedia key={(m.path||m.url||"")+i} m={m} url={m.path?urls[m.path]:m.url} onOpen={()=>setLb(i)} onRemove={()=>removeMedia(i)}/>)}
               </div>
             )}
 
             <div style={{display:"flex",gap:10,marginTop:20}}>
-              <button className="btn btn-primary" style={{flex:1}} onClick={save}>💾 Αποθήκευση δελτίου</button>
-              <button className="btn btn-ghost" onClick={()=>setSk(null)}>Ακύρωση</button>
+              <button className="btn btn-primary" style={{flex:1}} onClick={save} disabled={busy}>💾 Αποθήκευση δελτίου</button>
+              <button className="btn btn-ghost" onClick={closeForm}>Ακύρωση</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {lb>=0 && <Lightbox items={ml} index={lb} urls={urls} onClose={()=>setLb(-1)} onIndex={setLb}/>}
+    </div>
+  );
+}
+
+// ─── GALLERY ─────────────────────────────────────────────────────────────────
+function Gallery({user, kids=[], child=null}) {
+  const isParent = user.role==="parent";
+  const canUpload = !isParent;                       // Γραμματεία, Διοίκηση, Δασκάλες
+  const isOffice = isOfficeRole(user);
+  const [ft,setFt] = useState(isParent?"all":(isOffice?"all":(user.tmima_id||"all")));
+  const { rows, setRows, ready, err, reload } = useLiveRows("gallery_items", q=>q.select("*").order("created_at",{ascending:false}).order("id",{ascending:false}), []);
+  const [showUp,setShowUp] = useState(false);
+  const [lb,setLb] = useState(-1);
+  const [busy,setBusy] = useState(false), [prog,setProg] = useState("");
+  const [files,setFiles] = useState([]);
+  const [caption,setCaption] = useState("");
+  const [tmima,setTmima] = useState(isOffice?(TMIMATA[0]?.id||""):(user.tmima_id||""));
+  const [target,setTarget] = useState("all");     // "all" = όλο το τμήμα, αλλιώς id παιδιού
+  const fr = useRef();
+
+  // Ποια στοιχεία φαίνονται
+  const list = rows.filter(i=>{
+    if(isParent) return child ? (Number(i.kid_id)===Number(child.id) || (!i.kid_id && i.tmima===child.tmima)) : true;
+    return ft==="all" || i.tmima===ft;
+  });
+  const items = list.map(i=>({ ...i, type:i.kind==="video"?"video":"image" }));
+  const urls = useSignedUrls(items.map(i=>i.path));
+  const tmKids = kids.filter(k=>k.tmima===tmima).slice().sort((x,y)=>String(x.name).localeCompare(String(y.name),"el"));
+
+  const pick = (e)=>{ setFiles([...(e.target.files||[])]); e.target.value=""; };
+  const doUpload = async ()=>{
+    if(!files.length){ alert("Επιλέξτε πρώτα φωτογραφίες ή βίντεο."); return; }
+    if(!tmima){ alert("Επιλέξτε τμήμα."); return; }
+    setBusy(true); const errs=[]; let n=0;
+    const added=[];
+    for(const f of files){
+      n++; setProg(`Ανεβαίνει ${n} από ${files.length}…`);
+      try{
+        const m = await uploadMedia(`gallery/${tmima}`, f);
+        const rec = { tmima, kid_id: target==="all"?null:Number(target), path:m.path||m.url, kind:m.type, caption:caption.trim(), author_name:user.name };
+        if(!sb) added.push({ id:Date.now()+n, ...rec, url:m.url, created_at:new Date().toISOString() });
+        else {
+          const { error } = await sb.from("gallery_items").insert(rec);
+          if(error){ await removeMediaFile(m.path); throw error; }
+        }
+      }catch(er){ errs.push(`${f.name}: ${er.message||er}`); }
+    }
+    if(!sb && added.length) setRows(r=>[...added,...r]); else reload();
+    setBusy(false); setProg("");
+    if(errs.length) alert("Δεν ανέβηκαν:\n"+errs.join("\n"));
+    if(errs.length<files.length){ setShowUp(false); setFiles([]); setCaption(""); setTarget("all"); }
+  };
+  const canDelete = (i)=> isOffice || (!isParent && i.created_by && i.created_by===user.id);
+  const del = async (i)=>{
+    if(!window.confirm("Να διαγραφεί αυτό το αρχείο από το Gallery;")) return;
+    if(!sb){ setRows(rows.filter(x=>x.id!==i.id)); return; }
+    const { error } = await sb.from("gallery_items").delete().eq("id",i.id);
+    if(error){ alert("Δεν διαγράφηκε: "+error.message); return; }
+    await removeMediaFile(i.path); reload();
+  };
+
+  return (
+    <div className="page-in">
+      {!isParent && (
+        <div className="search-row">
+          <select className="select" value={ft} onChange={e=>setFt(e.target.value)}>
+            <option value="all">{isOffice?"Όλα τα τμήματα":"Όλες οι φωτογραφίες"}</option>
+            {TMIMATA.filter(t=>isOffice||t.id===user.tmima_id).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+          {canUpload && <button className="btn btn-primary" style={{marginLeft:"auto"}} onClick={()=>setShowUp(true)}>📷 Νέες φωτογραφίες / βίντεο</button>}
+        </div>
+      )}
+      {err && <div style={{fontSize:12,color:"var(--red)",marginBottom:10}}>Δεν φορτώθηκε το Gallery: {err}</div>}
+      {ready && items.length===0 ? (
+        <div style={{textAlign:"center",padding:"60px 20px",color:"var(--text3)"}}>
+          <div style={{fontSize:48,marginBottom:12}}>📷</div>
+          <div style={{fontFamily:"Playfair Display,serif",fontSize:18,fontWeight:600,marginBottom:6}}>Δεν υπάρχουν φωτογραφίες ακόμα</div>
+          <div style={{fontSize:13}}>{canUpload?"Πατήστε «Νέες φωτογραφίες / βίντεο» για να ανεβάσετε.":"Όταν η δασκάλα ανεβάσει φωτογραφίες, θα τις δείτε εδώ."}</div>
+        </div>
+      ) : (
+        <div className="media-grid" style={{gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:12}} onContextMenu={e=>e.preventDefault()}>
+          {items.map((i,idx)=>{
+            const t=TMIMATA.find(t=>t.id===i.tmima);
+            const kidName = i.kid_id ? (kids.find(k=>Number(k.id)===Number(i.kid_id))?.name) : "";
+            return (
+              <div key={i.id}>
+                <SecureMedia m={i} url={i.path&&!i.url?urls[i.path]:i.url} onOpen={()=>setLb(idx)} onRemove={canDelete(i)?()=>del(i):null}/>
+                <div style={{fontSize:11,marginTop:4,color:"var(--text2)"}}>
+                  {i.caption && <div style={{fontWeight:600}}>{i.caption}</div>}
+                  <div style={{color:"var(--text3)"}}>{!isParent && <>{t?.name}{kidName?` · ${kidName}`:""} · </>}{new Date(i.created_at).toLocaleDateString("el-GR",{day:"numeric",month:"short"})}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {lb>=0 && <Lightbox items={items} index={lb} urls={urls} onClose={()=>setLb(-1)} onIndex={setLb}/>}
+
+      {showUp&&(
+        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&!busy&&setShowUp(false)}>
+          <div className="modal">
+            <div className="modal-title">📷 Νέες φωτογραφίες / βίντεο<button className="modal-close" onClick={()=>!busy&&setShowUp(false)}>✕</button></div>
+            <div className="media-drop" onClick={()=>!busy&&fr.current.click()}>
+              <div style={{fontSize:36,marginBottom:8}}>📷</div>
+              <div style={{fontWeight:600,fontSize:14}}>{files.length?`${files.length} αρχεία επιλέχθηκαν`:"Πατήστε για επιλογή αρχείων"}</div>
+              <div style={{fontSize:12,color:"var(--text3)",marginTop:4}}>Φωτογραφίες ή βίντεο (μέχρι 50MB το καθένα) — μπορείτε να διαλέξετε πολλά μαζί</div>
+              <input ref={fr} type="file" multiple accept="image/*,video/*" style={{display:"none"}} onChange={pick}/>
+            </div>
+            <div className="f2" style={{marginTop:14}}>
+              <div className="fgroup"><label className="flabel">Τμήμα</label>
+                <select className="finput" value={tmima} onChange={e=>{setTmima(e.target.value);setTarget("all");}} disabled={!isOffice}>
+                  {TMIMATA.filter(t=>isOffice||t.id===user.tmima_id).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
+                </select></div>
+              <div className="fgroup"><label className="flabel">Για ποιον;</label>
+                <select className="finput" value={target} onChange={e=>setTarget(e.target.value)}>
+                  <option value="all">Όλο το τμήμα (το βλέπουν όλοι οι γονείς του τμήματος)</option>
+                  {tmKids.map(k=><option key={k.id} value={k.id}>Μόνο: {k.name}</option>)}
+                </select></div>
+            </div>
+            <div className="fgroup"><label className="flabel">Λεζάντα (προαιρετικά)</label><input className="finput" value={caption} onChange={e=>setCaption(e.target.value)} placeholder="π.χ. Ζωγραφική με νερομπογιές"/></div>
+            <div style={{fontSize:11,color:"var(--text3)",marginBottom:12}}>⚖️ Οι γονείς μπορούν μόνο να βλέπουν — όχι να κατεβάζουν.</div>
+            <div style={{display:"flex",gap:10}}>
+              <button className="btn btn-primary" style={{flex:1}} onClick={doUpload} disabled={busy}>{busy?(prog||"Ανεβαίνει…"):"⬆️ Ανέβασμα"}</button>
+              <button className="btn btn-ghost" onClick={()=>!busy&&setShowUp(false)}>Ακύρωση</button>
             </div>
           </div>
         </div>
@@ -2967,87 +3466,166 @@ function Deltion({user, kids, setKids}) {
   );
 }
 
-// ─── GALLERY ─────────────────────────────────────────────────────────────────
-function Gallery({user}) {
-  const [ft,setFt] = useState("all"), [showUp,setShowUp] = useState(false);
-  const [items,setItems] = useState(GALLERY_ITEMS);
-  const [caption,setCaption] = useState(""), [tmima,setTmima] = useState("vr-a");
-  const [selEmoji,setSelEmoji] = useState("📷");
+// ─── ΠΡΟΒΟΛΗ ΗΜΕΡΗΣΙΟΥ ΔΕΛΤΙΟΥ (κοινή για γονείς & Γραμματεία) ─────────────────────────
+const foodEmoji = (v)=> v==="Όλο"?"😋":v==="Λίγο"?"😐":v==="Καθόλου"?"😞":v==="Χ2"?"🤩":"❓";
+function ReportView({rep}) {
+  const nr = normReport(rep); const slept = nr.ypnos==="Ναι";
+  return (
+    <div>
+      {nr.food_week && <div style={{fontSize:12,color:"var(--text3)",marginBottom:8}}>🗓️ Εβδομάδα φαγητού: <strong>{nr.food_week}</strong></div>}
+      <div className="g2" style={{marginBottom:12}}>
+        {[["🌅 Πρωινό",nr.prwino],["☀️ Μεσημεριανό",nr.mesimeri],["🌇 Απογευματινό",nr.apogeyma]].map(([l,v])=>(
+          <div key={l} className="report-block">
+            <div className="report-key">{l}</div>
+            <div className="report-val"><span style={{fontSize:22}}>{foodEmoji(v)}</span>{v||"—"}</div>
+          </div>
+        ))}
+      </div>
+      {nr.food_notes && <div className="report-block" style={{marginBottom:10}}><div className="report-key"><Ico n="utensils" s={16}/>Σημειώσεις φαγητού</div><div style={{fontSize:13,color:"var(--text2)"}}>{nr.food_notes}</div></div>}
+      {rep && (rep.kenoseis==="Ναι"||rep.kenoseis==="Όχι") && (
+        <div className="report-block" style={{marginBottom:10}}>
+          <div className="report-key"><Ico n="clipboard" s={16}/>Κενώσεις</div>
+          <div className="report-val"><span style={{fontSize:22}}>{rep.kenoseis==="Ναι"?"✅":"❌"}</span>{rep.kenoseis==="Ναι"?"ΝΑΙ":"ΟΧΙ"}</div>
+          {nr.kenoseis_notes && <div style={{fontSize:13,color:"var(--text2)",marginTop:6}}>{nr.kenoseis_notes}</div>}
+        </div>
+      )}
+      <div className="report-block" style={{marginBottom:10}}>
+        <div className="report-key"><Ico n="moon" s={16}/>Ύπνος</div>
+        <div className="report-val"><span style={{fontSize:22}}>{slept?"😴":"🙂"}</span>{slept?"Κοιμήθηκε":"Δεν κοιμήθηκε"}</div>
+        {nr.ypnos_notes&&<div style={{fontSize:13,color:"var(--text2)",marginTop:6}}>{nr.ypnos_notes}</div>}
+      </div>
+      <div className="report-block" style={{marginBottom:10}}>
+        <div className="report-key"><Ico n="palette" s={16}/>Δραστηριότητα</div>
+        <div className="report-val"><span style={{fontSize:22}}>{nr.drastiriotita?"✅":"❌"}</span>{nr.drastiriotita?"Συμμετείχε κανονικά":"Δεν συμμετείχε"}</div>
+      </div>
+      <div className="report-block" style={{marginBottom:10}}>
+        <div className="report-key"><Ico n="sun" s={16}/>Προαύλιο</div>
+        <div className="report-val"><span style={{fontSize:22}}>{nr.proaulismos?"✅":"❌"}</span>{nr.proaulismos?"Βγήκε στο προαύλιο":"Δεν βγήκε στο προαύλιο"}</div>
+      </div>
+      <div className="report-block" style={{marginBottom:10}}>
+        <div className="report-key"><Ico n="smile" s={16}/>Διάθεση</div>
+        <div className="report-val">{nr.mood||"—"}</div>
+      </div>
+      {nr.notes&&<div className="report-block highlight"><div className="report-key"><Ico n="pin" s={16}/>Σημειώσεις δασκάλας</div><div style={{fontSize:14,fontWeight:500,color:"var(--green)"}}>{nr.notes}</div></div>}
+    </div>
+  );
+}
+// Φωτογραφίες ενός δελτίου — μόνο προβολή
+function ReportMedia({media, label}) {
+  const list = media||[];
+  const urls = useSignedUrls(list.map(m=>m.path));
+  const [lb,setLb] = useState(-1);
+  if(!list.length) return null;
+  return (
+    <div>
+      <div style={{fontSize:12,fontWeight:600,color:"var(--text3)",margin:"14px 0 8px",textTransform:"uppercase",letterSpacing:".05em"}}>📸 Φωτογραφίες</div>
+      <div className="media-grid" onContextMenu={e=>e.preventDefault()} style={{WebkitUserSelect:"none",userSelect:"none"}}>
+        {list.map((m,i)=><SecureMedia key={(m.path||m.url||"")+i} m={m} url={m.path?urls[m.path]:m.url} onOpen={()=>setLb(i)} label={label}/>)}
+      </div>
+      {lb>=0 && <Lightbox items={list} index={lb} urls={urls} onClose={()=>setLb(-1)} onIndex={setLb}/>}
+    </div>
+  );
+}
 
-  const filt = items.filter(i=>ft==="all"||(ft==="my"&&(i.child_id===1||i.shared))||i.tmima===ft);
-
-  const addItem=()=>{
-    setItems([...items,{id:Date.now(),tmima,date:TODAY,caption:caption||"Νέα φωτογραφία",type:"photo",emoji:selEmoji,shared:true}]);
-    setShowUp(false);setCaption("");
+// ─── ΙΣΤΟΡΙΚΟ ΑΠΟΥΣΙΩΝ & ΗΜΕΡΗΣΙΩΝ ΔΕΛΤΙΩΝ (Γραμματεία / Διοίκηση) ─────────────────────
+const monthOf = (iso)=>iso.slice(0,7);
+function Istoriko({user, kids}) {
+  const [month,setMonth] = useState(monthOf(TODAY));
+  const [tm,setTm] = useState("all");
+  const [tab,setTab] = useState("apousies");
+  const [q,setQ] = useState("");
+  const [open,setOpen] = useState(null);
+  const [y,m] = month.split("-").map(Number);
+  const from = `${month}-01`, to = `${month}-${String(new Date(y,m,0).getDate()).padStart(2,"0")}`;
+  const att = useLiveRows("attendance", qq=>qq.select("kid_id,day,present").gte("day",from).lte("day",to).order("day").order("kid_id"), [month]);
+  const reps = useLiveRows("daily_reports", qq=>qq.select("kid_id,date,data").gte("date",from).lte("date",to).order("date",{ascending:false}).order("kid_id"), [month]);
+  const days = []; for(let d=1; d<=new Date(y,m,0).getDate(); d++){ const dt=new Date(y,m-1,d); const wd=dt.getDay(); if(wd!==0&&wd!==6) days.push({ iso:`${month}-${String(d).padStart(2,"0")}`, d, wd:GR_DAYS[wd-1] }); }
+  const kidList = kids.filter(k=>(tm==="all"||k.tmima===tm) && (!q.trim() || String(k.name).toLowerCase().includes(q.trim().toLowerCase()))).slice().sort((a,b)=>String(a.name).localeCompare(String(b.name),"el"));
+  const presentSet = new Set(att.rows.filter(r=>r.present).map(r=>`${r.kid_id}|${r.day}`));
+  const recorded = new Set(att.rows.filter(r=>r.present).map(r=>r.day));          // ημέρες με καταγραφή παρουσιών
+  const cellOf = (kid,iso)=> presentSet.has(`${kid.id}|${iso}`) ? "P" : (recorded.has(iso) ? "A" : "-");
+  const recDays = days.filter(d=>recorded.has(d.iso));
+  const kidMap = new Map(kids.map(k=>[Number(k.id),k]));
+  const repRows = reps.rows.map(r=>({ ...r, kid:kidMap.get(Number(r.kid_id)) })).filter(r=>r.kid && (tm==="all"||r.kid.tmima===tm) && (!q.trim() || String(r.kid.name).toLowerCase().includes(q.trim().toLowerCase())));
+  const exportCsv = ()=>{
+    const head=["Παιδί","Τμήμα",...days.map(d=>d.iso),"Παρουσίες","Απουσίες"];
+    const lines=[head, ...kidList.map(k=>{ const cs=days.map(d=>cellOf(k,d.iso)); return [k.name,tmName(k.tmima),...cs.map(c=>c==="P"?"Π":c==="A"?"Α":""),cs.filter(c=>c==="P").length,cs.filter(c=>c==="A").length]; })];
+    const csv="﻿"+lines.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(";")).join("\n");
+    const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"})); a.download=`paroysies-${month}.csv`; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
   };
-
-  const EMOJIS=["📷","🎨","🌿","🏃","🎵","📚","🍳","🎭","🌳","🎪","🌈","⚽"];
-
+  const shiftMonth = (n)=>{ const d=new Date(y,m-1+n,1); setMonth(`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`); };
+  const mName = new Date(y,m-1,1).toLocaleDateString("el-GR",{month:"long",year:"numeric"});
   return (
     <div className="page-in">
-      <div className="search-row">
-        <select className="select" value={ft} onChange={e=>setFt(e.target.value)}>
-          <option value="all">Όλα τα τμήματα</option>
-          {user.role==="parent"&&<option value="my">Το παιδί μου</option>}
-          {TMIMATA.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
-        </select>
-        {(user.role==="teacher"||user.role==="admin"||user.role==="secretary")&&(
-          <button className="btn btn-primary" style={{marginLeft:"auto"}} onClick={()=>setShowUp(true)}>📷 Νέα φωτογραφία</button>
-        )}
+      <div className="card" style={{marginBottom:16}}>
+        <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
+          <button className="btn btn-ghost btn-sm" onClick={()=>shiftMonth(-1)}>‹</button>
+          <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:16,minWidth:150,textAlign:"center",textTransform:"capitalize"}}>{mName}</div>
+          <button className="btn btn-ghost btn-sm" onClick={()=>shiftMonth(1)} disabled={month>=monthOf(TODAY)}>›</button>
+          <select className="select" value={tm} onChange={e=>setTm(e.target.value)}><option value="all">Όλα τα τμήματα</option>{TMIMATA.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select>
+          <input className="finput" placeholder="Αναζήτηση παιδιού…" value={q} onChange={e=>setQ(e.target.value)} style={{maxWidth:200}}/>
+          {tab==="apousies" && <button className="btn btn-ghost btn-sm" style={{marginLeft:"auto"}} onClick={exportCsv}>⬇️ Εξαγωγή (Excel)</button>}
+        </div>
+        <div className="parent-tabs" style={{marginTop:14,marginBottom:0}}>
+          <button className={`parent-tab ${tab==="apousies"?"active":""}`} onClick={()=>setTab("apousies")}>📅 Παρουσίες / Απουσίες</button>
+          <button className={`parent-tab ${tab==="deltia"?"active":""}`} onClick={()=>setTab("deltia")}>📝 Ημερήσια δελτία</button>
+        </div>
       </div>
 
-      {filt.length===0?(
-        <div style={{textAlign:"center",padding:"60px 20px",color:"var(--text3)"}}>
-          <div style={{fontSize:48,marginBottom:12}}>📷</div>
-          <div style={{fontFamily:"Playfair Display,serif",fontSize:18,fontWeight:600,marginBottom:6}}>Δεν υπάρχουν φωτογραφίες</div>
-          <div style={{fontSize:13}}>Επιλέξτε διαφορετικό φίλτρο ή ανεβάστε νέες.</div>
-        </div>
-      ):(
-        <div className="gallery-grid">
-          {filt.map(item=>{
-            const t=TMIMATA.find(t=>t.id===item.tmima);
-            return (
-              <div key={item.id} className="gallery-item" style={{background:t?.color+"33"}}>
-                <div className="gallery-emoji">{item.emoji}</div>
-                <div className="gallery-overlay">
-                  <div className="gallery-caption">{item.caption}</div>
-                  <div className="gallery-meta">{t?.name} · {new Date(item.date).toLocaleDateString("el-GR",{day:"numeric",month:"short"})}</div>
-                </div>
-                {item.shared&&<span className="gallery-badge b-earth" style={{background:"rgba(47,79,62,.8)",color:"#fff"}}>Κοινό</span>}
-                {user.role==="parent"&&(
-                  <div style={{position:"absolute",inset:0,display:"flex",alignItems:"flex-start",justifyContent:"flex-start",padding:8,pointerEvents:"none"}}>
-                    <span style={{fontSize:10,background:"rgba(0,0,0,.45)",color:"#fff",padding:"2px 6px",borderRadius:4,fontWeight:600}}>🔒 Χωρίς λήψη</span>
-                  </div>
-                )}
-              </div>
-            );
-          })}
+      {tab==="apousies" && (
+        <div className="card">
+          {att.err && <div style={{fontSize:12,color:"var(--red)",marginBottom:8}}>Δεν φορτώθηκε το ιστορικό: {att.err}</div>}
+          {recDays.length===0 ? (
+            <div style={{textAlign:"center",padding:"30px 10px",color:"var(--text3)",fontSize:13}}>Δεν υπάρχουν καταγεγραμμένες παρουσίες αυτόν τον μήνα.<br/>Το ιστορικό ξεκινά από τη στιγμή που οι δασκάλες/γραμματεία σημειώνουν παρουσίες στην οθόνη «Παρουσίες».</div>
+          ) : (
+            <div style={{overflowX:"auto"}}>
+              <table style={{minWidth:360+recDays.length*34}}>
+                <thead><tr><th style={{position:"sticky",left:0,background:"var(--white)"}}>Παιδί</th>{recDays.map(d=><th key={d.iso} style={{textAlign:"center",padding:"6px 4px",fontSize:11}} title={`${d.wd} ${d.iso}`}>{d.d}</th>)}<th style={{textAlign:"center"}}>Π</th><th style={{textAlign:"center"}}>Α</th></tr></thead>
+                <tbody>
+                  {kidList.map(k=>{ const cs=recDays.map(d=>cellOf(k,d.iso)); const pc=cs.filter(c=>c==="P").length, ac=cs.filter(c=>c==="A").length; return (
+                    <tr key={k.id}>
+                      <td style={{position:"sticky",left:0,background:"var(--white)",fontWeight:600,whiteSpace:"nowrap"}}>{k.name}{tm==="all"&&<div style={{fontSize:10,fontWeight:400,color:"var(--text3)"}}>{tmName(k.tmima)}</div>}</td>
+                      {cs.map((c,i)=><td key={i} style={{textAlign:"center",padding:"6px 4px",color:c==="P"?"var(--green)":c==="A"?"var(--red)":"var(--text3)",background:c==="A"?"#FEF2F2":"transparent",fontWeight:700,fontSize:12}}>{c==="P"?"✓":c==="A"?"Α":"·"}</td>)}
+                      <td style={{textAlign:"center",fontWeight:700,color:"var(--green)"}}>{pc}</td>
+                      <td style={{textAlign:"center",fontWeight:700,color:ac?"var(--red)":"var(--text3)"}}>{ac}</td>
+                    </tr>); })}
+                </tbody>
+              </table>
+              <div style={{fontSize:11,color:"var(--text3)",marginTop:10}}>✓ παρών · Α απών (δεν σημειώθηκε παρουσία σε ημέρα λειτουργίας) · Εμφανίζονται μόνο οι ημέρες που σημειώθηκαν παρουσίες.</div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* UPLOAD MODAL */}
-      {showUp&&(
-        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setShowUp(false)}>
-          <div className="modal">
-            <div className="modal-title">📷 Νέα φωτογραφία<button className="modal-close" onClick={()=>setShowUp(false)}>✕</button></div>
-            <div className="media-drop" onClick={()=>alert("Επιλογή αρχείου — ενεργοποιείται με backend")}>
-              <div style={{fontSize:36,marginBottom:8}}>📷</div>
-              <div style={{fontWeight:600,fontSize:14}}>Κλικ για επιλογή αρχείου</div>
-              <div style={{fontSize:12,color:"var(--text3)",marginTop:4}}>JPG, PNG, MP4 — μέχρι 50MB</div>
-            </div>
-            <div className="fgroup" style={{marginTop:14}}><label className="flabel">Επιλογή emoji (αντί εικόνας στο demo)</label>
-              <div style={{display:"flex",flexWrap:"wrap",gap:6,marginTop:6}}>
-                {EMOJIS.map(e=><button key={e} onClick={()=>setSelEmoji(e)} style={{width:36,height:36,borderRadius:8,border:`2px solid ${selEmoji===e?"var(--green)":"var(--beige3)"}`,background:selEmoji===e?"var(--green3)":"var(--white)",fontSize:18,cursor:"pointer"}}>{e}</button>)}
-              </div>
-            </div>
-            <div className="f2">
-              <div className="fgroup"><label className="flabel">Τμήμα</label><select className="finput" value={tmima} onChange={e=>setTmima(e.target.value)}>{TMIMATA.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></div>
-              <div className="fgroup"><label className="flabel">Λεζάντα</label><input className="finput" value={caption} onChange={e=>setCaption(e.target.value)} placeholder="π.χ. Ζωγραφική με νερομπογιές"/></div>
-            </div>
-            <div style={{display:"flex",gap:10}}>
-              <button className="btn btn-primary" style={{flex:1}} onClick={addItem}>Αποθήκευση</button>
-              <button className="btn btn-ghost" onClick={()=>setShowUp(false)}>Ακύρωση</button>
-            </div>
+      {tab==="deltia" && (
+        <div className="card">
+          {reps.err && <div style={{fontSize:12,color:"var(--red)",marginBottom:8}}>Δεν φορτώθηκαν τα δελτία: {reps.err}</div>}
+          {repRows.length===0 ? <div style={{textAlign:"center",padding:"30px 10px",color:"var(--text3)",fontSize:13}}>Δεν υπάρχουν δελτία για αυτά τα φίλτρα.</div> : (
+            <table>
+              <thead><tr><th>Ημερομηνία</th><th>Παιδί</th><th>Τμήμα</th><th>Φαγητό</th><th>Ύπνος</th><th>Κενώσεις</th><th></th></tr></thead>
+              <tbody>
+                {repRows.map(r=>{ const nr=normReport(r.data); return (
+                  <tr key={r.kid_id+"|"+r.date} style={{cursor:"pointer"}} onClick={()=>setOpen(r)}>
+                    <td style={{whiteSpace:"nowrap"}}>{new Date(r.date+"T12:00:00").toLocaleDateString("el-GR",{weekday:"short",day:"numeric",month:"short"})}</td>
+                    <td style={{fontWeight:600}}>{r.kid.name}</td>
+                    <td>{tmName(r.kid.tmima)}</td>
+                    <td>{[nr.prwino,nr.mesimeri,nr.apogeyma].join(" · ")}</td>
+                    <td>{nr.ypnos}</td>
+                    <td>{r.data&&r.data.kenoseis?r.data.kenoseis:"—"}</td>
+                    <td>{(r.data?.media||[]).length>0?`📷 ${(r.data.media).length}`:""}</td>
+                  </tr>); })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {open && (
+        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setOpen(null)}>
+          <div className="modal modal-lg">
+            <div className="modal-title">📝 {open.kid.name} — {new Date(open.date+"T12:00:00").toLocaleDateString("el-GR",{weekday:"long",day:"numeric",month:"long",year:"numeric"})}<button className="modal-close" onClick={()=>setOpen(null)}>✕</button></div>
+            <ReportView rep={open.data}/>
+            <ReportMedia media={open.data?.media} label="🔒 Μόνο προβολή"/>
           </div>
         </div>
       )}
@@ -3542,7 +4120,6 @@ function ParentPortal({user, kids}) {
   );
   const rep=(child.daily_reports||[]).find(r=>r.date===TODAY);
   const t=TMIMATA.find(t=>t.id===child.tmima);
-  const fe=(v)=>!v?"❓":v.includes("κανονικά")||v.includes("πολύ")?"😊":v.includes("λίγο")?"😐":"😞";
   const sendMsg=()=>{
     if(!msg.trim())return;
     const t2=TMIMATA.find(x=>x.id===child.tmima);
@@ -3579,9 +4156,9 @@ function ParentPortal({user, kids}) {
         </div>
 
         <div className="parent-tabs" style={{flexWrap:"wrap"}}>
-          {["deltion","anakoinoseis","gallery","paroxes","epikoinonia"].map(tb=>(
+          {["deltion","anakoinoseis","programma","menu","gallery","paroxes","epikoinonia"].map(tb=>(
             <button key={tb} className={`parent-tab ${tab===tb?"active":""}`} onClick={()=>setTab(tb)}>
-              {tb==="deltion"?"📋 Δελτίο":tb==="anakoinoseis"?"📢 Ανακοινώσεις":tb==="gallery"?"📸 Gallery":tb==="paroxes"?"⭐ Παροχές":"✉️ Επικοινωνία"}
+              {tb==="deltion"?"📋 Δελτίο":tb==="anakoinoseis"?"📢 Ανακοινώσεις":tb==="programma"?"🗓️ Πρόγραμμα":tb==="menu"?"🍽️ Μενού":tb==="gallery"?"📸 Gallery":tb==="paroxes"?"⭐ Παροχές":"✉️ Επικοινωνία"}
             </button>
           ))}
         </div>
@@ -3589,39 +4166,11 @@ function ParentPortal({user, kids}) {
         {tab==="deltion"&&(rep?(
           <div className="card">
             <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:16,color:"var(--green)",marginBottom:16}}>📅 Δελτίο {new Date().toLocaleDateString("el-GR",{day:"numeric",month:"long"})}</div>
-            <div className="g2" style={{marginBottom:12}}>
-              {[["🌅 Πρωινό",rep.prwino],["☀️ Μεσημεριανό",rep.mesimeri],["🌇 Απογευματινό",rep.apogeyma]].map(([l,v])=>(
-                <div key={l} className="report-block">
-                  <div className="report-key">{l}</div>
-                  <div className="report-val"><span style={{fontSize:22}}>{fe(v)}</span>{v}</div>
-                </div>
-              ))}
-            </div>
-            {(()=>{ const nr=normReport(rep); const slept=nr.ypnos==="Ναι"; return (
-              <div className="report-block" style={{marginBottom:10}}>
-                <div className="report-key"><Ico n="moon" s={16}/>Ύπνος</div>
-                <div className="report-val"><span style={{fontSize:22}}>{slept?"😴":"🙂"}</span>{slept?"Κοιμήθηκε":"Δεν κοιμήθηκε"}</div>
-                {nr.ypnos_notes&&<div style={{fontSize:13,color:"var(--text2)",marginTop:6}}>{nr.ypnos_notes}</div>}
-              </div>); })()}
-            <div className="report-block" style={{marginBottom:10}}>
-              <div className="report-key"><Ico n="palette" s={16}/>Δραστηριότητα</div>
-              <div className="report-val"><span style={{fontSize:22}}>{rep.drastiriotita?"✅":"❌"}</span>{rep.drastiriotita?"Συμμετείχε κανονικά":"Δεν συμμετείχε"}</div>
-            </div>
-            <div className="report-block" style={{marginBottom:10}}>
-              <div className="report-key"><Ico n="sun" s={16}/>Προαύλιο</div>
-              <div className="report-val"><span style={{fontSize:22}}>{rep.proaulismos?"✅":"❌"}</span>{rep.proaulismos?"Βγήκε στο προαύλιο":"Δεν βγήκε στο προαύλιο"}</div>
-            </div>
-            <div className="report-block" style={{marginBottom:10}}>
-              <div className="report-key"><Ico n="smile" s={16}/>Διάθεση</div>
-              <div className="report-val">{rep.mood||"—"}</div>
-            </div>
-            {rep.notes&&<div className="report-block highlight"><div className="report-key"><Ico n="pin" s={16}/>Σημειώσεις δασκάλας</div><div style={{fontSize:14,fontWeight:500,color:"var(--green)"}}>{rep.notes}</div></div>}
+            <ReportView rep={rep}/>
             {(rep.media||[]).length>0&&(
               <div>
-                <div style={{fontSize:12,fontWeight:600,color:"var(--text3)",margin:"14px 0 8px",textTransform:"uppercase",letterSpacing:".05em"}}>📸 Φωτογραφίες</div>
-
                 {/* ΝΟΜΙΚΗ ΣΗΜΕΙΩΣΗ */}
-                <div style={{background:"#FFF8E7",border:"1.5px solid #F5B800",borderRadius:12,padding:"12px 14px",marginBottom:12,display:"flex",gap:10,alignItems:"flex-start"}}>
+                <div style={{background:"#FFF8E7",border:"1.5px solid #F5B800",borderRadius:12,padding:"12px 14px",margin:"14px 0 12px",display:"flex",gap:10,alignItems:"flex-start"}}>
                   <span style={{fontSize:20,flexShrink:0}}>⚖️</span>
                   <div>
                     <div style={{fontWeight:700,fontSize:12,color:"#92400E",marginBottom:4}}>
@@ -3635,29 +4184,7 @@ function ParentPortal({user, kids}) {
                     </div>
                   </div>
                 </div>
-
-                {/* ΦΩΤΟΓΡΑΦΙΕΣ — protected */}
-                <div className="media-grid"
-                  onContextMenu={e=>e.preventDefault()}
-                  style={{WebkitUserSelect:"none",userSelect:"none"}}>
-                  {rep.media.map((m,i)=>(
-                    <div key={i} className="media-thumb media-thumb-parent"
-                      onContextMenu={e=>e.preventDefault()}
-                      onDragStart={e=>e.preventDefault()}>
-                      {m.type==="image"
-                        ? <img src={m.url} alt="" draggable="false" onContextMenu={e=>e.preventDefault()}/>
-                        : <div style={{fontSize:28}}>🎬</div>}
-                      {/* Always-on transparent blocker layer */}
-                      <div className="media-protect" onContextMenu={e=>e.preventDefault()}/>
-                      {/* Bottom label always visible */}
-                      <div className="no-dl">🔒 Μόνο ιδιωτική προβολή</div>
-                      {/* Hover info */}
-                      <div className="no-dl-hover">🚫 Απαγορεύεται η λήψη & κοινοποίηση</div>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Footer note */}
+                <ReportMedia media={rep.media} label="🔒 Μόνο ιδιωτική προβολή"/>
                 <div style={{fontSize:10,color:"var(--text3)",marginTop:8,textAlign:"center",fontStyle:"italic"}}>
                   Βάσει GDPR · Ν. 4624/2019 · Προστασία Προσωπικών Δεδομένων Ανηλίκων
                 </div>
@@ -3672,24 +4199,12 @@ function ParentPortal({user, kids}) {
           </div>
         ))}
 
-        {tab==="anakoinoseis"&&(
-          <div>
-            {SEC_MSGS.map(m=>(
-              <div key={m.id} style={{padding:"14px 16px",borderRadius:12,border:"1.5px solid var(--beige3)",marginBottom:9,background:"var(--white)"}}>
-                <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:5}}>
-                  <span style={{fontSize:16}}>{m.type==="financial"?"💰":m.type==="route"?"🚌":"📚"}</span>
-                  <span style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:14}}>{m.subject}</span>
-                </div>
-                <div style={{fontSize:13,color:"var(--text2)",marginBottom:4}}>{m.body}</div>
-                <div style={{fontSize:11,color:"var(--text3)"}}>{m.date}</div>
-              </div>
-            ))}
-          </div>
-        )}
+        {tab==="anakoinoseis" && <Anakoinoseis user={user}/>}
+        {tab==="programma" && <Programma user={user}/>}
+        {tab==="menu" && <Menou user={user}/>}
 
         {tab==="gallery"&&(
           <div>
-            {/* ΝΟΜΙΚΗ ΣΗΜΕΙΩΣΗ */}
             <div style={{background:"#FFF8E7",border:"1.5px solid #F5B800",borderRadius:12,padding:"13px 15px",marginBottom:14,display:"flex",gap:10,alignItems:"flex-start"}}>
               <span style={{fontSize:20,flexShrink:0}}>⚖️</span>
               <div>
@@ -3704,25 +4219,7 @@ function ParentPortal({user, kids}) {
                 </div>
               </div>
             </div>
-
-            <div className="gallery-grid"
-              onContextMenu={e=>e.preventDefault()}
-              style={{WebkitUserSelect:"none",userSelect:"none"}}>
-              {GALLERY_ITEMS.filter(i=>i.child_id===child.id||i.shared).map(item=>{
-                const t=TMIMATA.find(t=>t.id===item.tmima);
-                return (
-                  <div key={item.id} className="gallery-item" style={{background:t?.color+"33"}}
-                    onContextMenu={e=>e.preventDefault()}
-                    onDragStart={e=>e.preventDefault()}>
-                    <div className="gallery-emoji">{item.emoji}</div>
-                    <div className="gallery-overlay"><div className="gallery-caption">{item.caption}</div></div>
-                    {/* Transparent protection layer */}
-                    <div style={{position:"absolute",inset:0,zIndex:2}} onContextMenu={e=>e.preventDefault()}/>
-                    <div style={{position:"absolute",top:8,left:8,fontSize:9,background:"rgba(0,0,0,.55)",color:"#fff",padding:"2px 7px",borderRadius:4,fontWeight:700,zIndex:3,letterSpacing:".02em"}}>🔒 Μόνο ιδ. προβολή</div>
-                  </div>
-                );
-              })}
-            </div>
+            <Gallery user={user} kids={myKids} child={child}/>
             <div style={{fontSize:10,color:"var(--text3)",marginTop:10,textAlign:"center",fontStyle:"italic"}}>
               Βάσει GDPR · Ν. 4624/2019 · Προστασία Προσωπικών Δεδομένων Ανηλίκων
             </div>
@@ -4634,21 +5131,203 @@ function Anafores({kids, user, users=[]}) {
 }
 
 // ─── ΠΡΟΓΡΑΜΜΑ ───────────────────────────────────────────────────────────────
-function Programma() {
-  const PROG={"Δευτέρα":["Πρωινό 08:00","Ελεύθερο παιχνίδι 09:00","Κύκλος 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Απόγευμα 15:00"],"Τρίτη":["Πρωινό 08:00","Μουσική 09:30","Τέχνη 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Εξωτερικό 15:00"],"Τετάρτη":["Πρωινό 08:00","Γυμναστική 09:00","Παιχνίδι 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Ανάγνωση 15:30"],"Πέμπτη":["Πρωινό 08:00","Θέατρο 09:30","Αγγλικά 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Παιχνίδι 15:00"],"Παρασκευή":["Πρωινό 08:00","Ελεύθερο 09:00","Μαγειρική 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Εκδηλώσεις 15:00"]};
+const DEFAULT_PROG={"Δευτέρα":["Πρωινό 08:00","Ελεύθερο παιχνίδι 09:00","Κύκλος 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Απόγευμα 15:00"],"Τρίτη":["Πρωινό 08:00","Μουσική 09:30","Τέχνη 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Εξωτερικό 15:00"],"Τετάρτη":["Πρωινό 08:00","Γυμναστική 09:00","Παιχνίδι 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Ανάγνωση 15:30"],"Πέμπτη":["Πρωινό 08:00","Θέατρο 09:30","Αγγλικά 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Παιχνίδι 15:00"],"Παρασκευή":["Πρωινό 08:00","Ελεύθερο 09:00","Μαγειρική 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Εκδηλώσεις 15:00"]};
+const isOfficeRole = (u) => !!u && (u.role==="admin"||u.role==="secretary");
+
+function Programma({user}) {
+  const canEdit = isOfficeRole(user);
+  const [prog,saveProg,ready] = useSetting("program", DEFAULT_PROG);
+  const [edit,setEdit] = useState(false), [draft,setDraft] = useState({}), [saving,setSaving] = useState(false);
+  const startEdit = ()=>{ const d={}; GR_DAYS.forEach(day=>{ d[day]=((prog&&prog[day])||[]).join("\n"); }); setDraft(d); setEdit(true); };
+  const doSave = async ()=>{
+    setSaving(true);
+    try{
+      const v={}; GR_DAYS.forEach(day=>{ v[day]=(draft[day]||"").split("\n").map(s=>s.trim()).filter(Boolean); });
+      await saveProg(v); setEdit(false);
+    }catch(e){ alert("Δεν αποθηκεύτηκε: "+(e.message||e)); }
+    setSaving(false);
+  };
+  const cur = prog || DEFAULT_PROG;
   return (
     <div className="page-in">
       <div className="card" style={{marginBottom:20}}>
-        <div className="card-title"><Ico n="calendar" s={16}/>Εβδομαδιαίο πρόγραμμα</div>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10,marginBottom:12}}>
+          <div className="card-title" style={{margin:0}}><Ico n="calendar" s={16}/>Εβδομαδιαίο πρόγραμμα</div>
+          {canEdit && !edit && <button className="btn btn-primary btn-sm" onClick={startEdit}>✏️ Επεξεργασία προγράμματος</button>}
+          {canEdit && edit && (
+            <div style={{display:"flex",gap:8}}>
+              <button className="btn btn-primary btn-sm" onClick={doSave} disabled={saving}>{saving?"Αποθήκευση…":"💾 Αποθήκευση"}</button>
+              <button className="btn btn-ghost btn-sm" onClick={()=>setEdit(false)}>Ακύρωση</button>
+            </div>
+          )}
+        </div>
+        {edit && <p style={{fontSize:12,color:"var(--text3)",marginBottom:10}}>Γράψτε μία δραστηριότητα σε κάθε γραμμή (π.χ. «Μουσική 09:30»). Ό,τι αλλάξετε το βλέπουν αμέσως και οι γονείς.</p>}
         <div className="prog-grid" style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:10}}>
-          {Object.entries(PROG).map(([day,items])=>(
+          {GR_DAYS.map(day=>(
             <div key={day} style={{background:"var(--beige)",borderRadius:12,padding:13}}>
               <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:12,color:"var(--green)",textAlign:"center",marginBottom:10,paddingBottom:8,borderBottom:"1px solid var(--beige3)"}}>{day}</div>
-              {items.map((item,i)=><div key={i} style={{fontSize:11,padding:"5px 9px",borderRadius:7,marginBottom:5,background:"var(--green3)",color:"var(--green)",fontWeight:500}}>{item}</div>)}
+              {edit
+                ? <textarea className="finput" rows={8} value={draft[day]||""} onChange={e=>setDraft({...draft,[day]:e.target.value})} style={{width:"100%",fontSize:11,resize:"vertical"}}/>
+                : (cur[day]||[]).map((item,i)=><div key={i} style={{fontSize:11,padding:"5px 9px",borderRadius:7,marginBottom:5,background:"var(--green3)",color:"var(--green)",fontWeight:500}}>{item}</div>)}
             </div>
           ))}
         </div>
       </div>
+    </div>
+  );
+}
+
+// ─── ΜΕΝΟΥ ΦΑΓΗΤΟΥ (5 εβδομάδες που επαναλαμβάνονται) ─────────────────────────────
+function mondayOf(iso){ const d=new Date(iso+"T12:00:00"); d.setDate(d.getDate()-((d.getDay()+6)%7)); return localISO(d); }
+function menuInfoFor(menu, iso){
+  if(!menu || !menu.start) return { week:0, day:null, meals:null };
+  const s=new Date(mondayOf(menu.start)+"T12:00:00"), t=new Date(iso+"T12:00:00");
+  const days=Math.round((t-s)/864e5);
+  const week=((Math.floor(days/7)%5)+5)%5+1;
+  const wd=(t.getDay()+6)%7;
+  const day = wd<5 ? GR_DAYS[wd] : null;
+  return { week, day, meals: day ? ((menu.weeks||{})[week]||{})[day]||null : null };
+}
+const MENU_MEALS = [["prwino","🌅 Πρωινό"],["mesimeri","☀️ Μεσημεριανό"],["apogeyma","🌇 Απογευματινό"]];
+function Menou({user}) {
+  const canEdit = isOfficeRole(user);
+  const [menu,saveMenu,ready] = useSetting("menu", { start:"", weeks:{} });
+  const info = menuInfoFor(menu, TODAY);
+  const [wk,setWk] = useState(null);
+  const sel = wk || info.week || 1;
+  const [edit,setEdit] = useState(false), [draft,setDraft] = useState(null), [saving,setSaving] = useState(false);
+  const startEdit = ()=>{ setDraft(JSON.parse(JSON.stringify({ start:(menu&&menu.start)||"", weeks:(menu&&menu.weeks)||{} }))); setEdit(true); };
+  const setCell = (w,d,k,v)=>{ const n=JSON.parse(JSON.stringify(draft)); n.weeks[w]=n.weeks[w]||{}; n.weeks[w][d]=n.weeks[w][d]||{}; n.weeks[w][d][k]=v; setDraft(n); };
+  const doSave = async ()=>{
+    setSaving(true);
+    try{ await saveMenu({ ...draft, start: draft.start ? mondayOf(draft.start) : "" }); setEdit(false); }
+    catch(e){ alert("Δεν αποθηκεύτηκε: "+(e.message||e)); }
+    setSaving(false);
+  };
+  const src = edit ? draft : (menu||{start:"",weeks:{}});
+  const cell = (d,k)=>((src.weeks||{})[sel]||{})[d]?.[k]||"";
+  return (
+    <div className="page-in">
+      {info.week>0 && (
+        <div className="card" style={{marginBottom:16,background:"var(--green3)"}}>
+          <div className="card-title" style={{margin:0,marginBottom:8}}>🍽️ Σήμερα{info.day?` — ${info.day}`:""} · {info.week}η εβδομάδα</div>
+          {info.meals ? (
+            <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10}}>
+              {MENU_MEALS.map(([k,l])=><div key={k} style={{background:"var(--white)",borderRadius:10,padding:"10px 12px"}}><div style={{fontSize:11,fontWeight:700,color:"var(--text3)",marginBottom:4}}>{l}</div><div style={{fontSize:13}}>{info.meals[k]||"—"}</div></div>)}
+            </div>
+          ) : <div style={{fontSize:13,color:"var(--text3)"}}>{info.day?"Δεν έχει συμπληρωθεί το μενού για σήμερα.":"Σαββατοκύριακο — δεν υπάρχει μενού."}</div>}
+        </div>
+      )}
+      <div className="card">
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10,marginBottom:12}}>
+          <div className="card-title" style={{margin:0}}>🍽️ Μενού φαγητού</div>
+          {canEdit && !edit && <button className="btn btn-primary btn-sm" onClick={startEdit}>✏️ Επεξεργασία μενού</button>}
+          {canEdit && edit && (
+            <div style={{display:"flex",gap:8}}>
+              <button className="btn btn-primary btn-sm" onClick={doSave} disabled={saving}>{saving?"Αποθήκευση…":"💾 Αποθήκευση"}</button>
+              <button className="btn btn-ghost btn-sm" onClick={()=>setEdit(false)}>Ακύρωση</button>
+            </div>
+          )}
+        </div>
+        {edit && (
+          <div style={{background:"var(--beige)",borderRadius:10,padding:"10px 14px",marginBottom:12}}>
+            <label className="flabel">Ποια Δευτέρα ξεκινά η 1η εβδομάδα;</label>
+            <input type="date" className="finput" value={draft.start||""} onChange={e=>setDraft({...draft,start:e.target.value})} style={{maxWidth:200}}/>
+            <div style={{fontSize:11,color:"var(--text3)",marginTop:6}}>Οι 5 εβδομάδες επαναλαμβάνονται κυκλικά (1η, 2η, 3η, 4η, 5η, ξανά 1η…). Έτσι η εφαρμογή ξέρει ποια εβδομάδα είναι σήμερα.</div>
+          </div>
+        )}
+        {!edit && !(menu&&menu.start) && <div style={{fontSize:13,color:"var(--text3)",marginBottom:12}}>{canEdit?"Δεν έχει οριστεί ακόμα μενού. Πατήστε «Επεξεργασία μενού».":"Το μενού δεν έχει αναρτηθεί ακόμα."}</div>}
+        <div className="pill-row" style={{marginBottom:14}}>
+          {WEEK_OPTS.map((o,i)=><div key={o} className={`pill ${sel===i+1?"sel":""}`} onClick={()=>setWk(i+1)}>{o} εβδομάδα{info.week===i+1?" ⭐":""}</div>)}
+        </div>
+        <div style={{overflowX:"auto"}}>
+          <table className="tbl" style={{width:"100%",minWidth:560}}>
+            <thead><tr><th style={{width:100}}>Ημέρα</th>{MENU_MEALS.map(([k,l])=><th key={k}>{l}</th>)}</tr></thead>
+            <tbody>
+              {GR_DAYS.map(d=>(
+                <tr key={d}>
+                  <td style={{fontWeight:600}}>{d}</td>
+                  {MENU_MEALS.map(([k])=>(
+                    <td key={k}>{edit
+                      ? <textarea className="finput" rows={2} value={cell(d,k)} onChange={e=>setCell(sel,d,k,e.target.value)} style={{width:"100%",fontSize:12,resize:"vertical"}}/>
+                      : (cell(d,k)||<span style={{color:"var(--text3)"}}>—</span>)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── ΑΝΑΚΟΙΝΩΣΕΙΣ (όλοι διαβάζουν· γράφουν μόνο Γραμματεία/Διοίκηση) ──────────────────
+function Anakoinoseis({user}) {
+  const canPost = isOfficeRole(user);
+  const { rows, setRows, ready, err, reload } = useLiveRows("announcements", q=>q.select("*").order("pinned",{ascending:false}).order("created_at",{ascending:false}).order("id",{ascending:false}), []);
+  const [f,setF] = useState(null);   // {id?,title,body,pinned}
+  const [saving,setSaving] = useState(false);
+  const save = async ()=>{
+    if(!f.title.trim()){ alert("Γράψτε έναν τίτλο."); return; }
+    setSaving(true);
+    try{
+      const rec = { title:f.title.trim(), body:f.body||"", pinned:!!f.pinned };
+      if(!sb){
+        if(f.id) setRows(rows.map(r=>r.id===f.id?{...r,...rec}:r));
+        else setRows([{ id:Date.now(), ...rec, author_name:user.name, created_at:new Date().toISOString() },...rows]);
+      } else if(f.id){
+        const { error } = await sb.from("announcements").update(rec).eq("id",f.id); if(error) throw error; reload();
+      } else {
+        const { error } = await sb.from("announcements").insert({ ...rec, author_name:user.name }); if(error) throw error; reload();
+      }
+      setF(null);
+    }catch(e){ alert("Δεν αποθηκεύτηκε: "+(e.message||e)); }
+    setSaving(false);
+  };
+  const del = async (r)=>{
+    if(!window.confirm(`Διαγραφή της ανακοίνωσης «${r.title}»;`)) return;
+    if(!sb){ setRows(rows.filter(x=>x.id!==r.id)); return; }
+    const { error } = await sb.from("announcements").delete().eq("id",r.id);
+    if(error) alert("Δεν διαγράφηκε: "+error.message); else reload();
+  };
+  const sorted = [...rows].sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || String(b.created_at).localeCompare(String(a.created_at)));
+  return (
+    <div className="page-in">
+      {canPost && <div style={{marginBottom:14}}><button className="btn btn-primary" onClick={()=>setF({title:"",body:"",pinned:false})}>📢 Νέα ανακοίνωση</button></div>}
+      {err && <div style={{fontSize:12,color:"var(--red)",marginBottom:10}}>Δεν φορτώθηκαν οι ανακοινώσεις: {err}</div>}
+      {ready && sorted.length===0 && (
+        <div style={{textAlign:"center",padding:"44px 20px",background:"var(--white)",borderRadius:"var(--radius)",border:"1.5px dashed var(--beige3)"}}>
+          <div style={{fontSize:40,marginBottom:10}}>📢</div>
+          <div style={{fontFamily:"Playfair Display,serif",fontSize:16,fontWeight:600}}>Δεν υπάρχουν ανακοινώσεις</div>
+        </div>
+      )}
+      {sorted.map(r=>(
+        <div key={r.id} style={{padding:"14px 16px",borderRadius:12,border:`1.5px solid ${r.pinned?"#F5B800":"var(--beige3)"}`,marginBottom:10,background:r.pinned?"#FFFBEB":"var(--white)"}}>
+          <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:5,flexWrap:"wrap"}}>
+            <span style={{fontSize:16}}>{r.pinned?"📌":"📢"}</span>
+            <span style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:15,flex:1}}>{r.title}</span>
+            {canPost && <button className="btn btn-ghost btn-sm" onClick={()=>setF({id:r.id,title:r.title,body:r.body||"",pinned:!!r.pinned})}>✏️</button>}
+            {canPost && <button className="btn btn-danger btn-sm" onClick={()=>del(r)}>🗑️</button>}
+          </div>
+          {r.body && <div style={{fontSize:13,color:"var(--text2)",whiteSpace:"pre-wrap",marginBottom:6}}>{r.body}</div>}
+          <div style={{fontSize:11,color:"var(--text3)"}}>{new Date(r.created_at).toLocaleDateString("el-GR",{day:"numeric",month:"long",year:"numeric"})}{r.author_name?` · ${r.author_name}`:""}</div>
+        </div>
+      ))}
+      {f && (
+        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setF(null)}>
+          <div className="modal">
+            <div className="modal-title">{f.id?"✏️ Επεξεργασία ανακοίνωσης":"📢 Νέα ανακοίνωση"}<button className="modal-close" onClick={()=>setF(null)}>✕</button></div>
+            <div className="fgroup"><label className="flabel">Τίτλος</label><input className="finput" value={f.title} onChange={e=>setF({...f,title:e.target.value})} placeholder="π.χ. Κλειστά την Παρασκευή"/></div>
+            <div className="fgroup"><label className="flabel">Κείμενο</label><textarea className="finput" rows={6} value={f.body} onChange={e=>setF({...f,body:e.target.value})} style={{width:"100%",resize:"vertical"}}/></div>
+            <label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,marginBottom:14,cursor:"pointer"}}><input type="checkbox" checked={f.pinned} onChange={e=>setF({...f,pinned:e.target.checked})}/> 📌 Καρφίτσωμα στην κορυφή</label>
+            <div style={{display:"flex",gap:10}}>
+              <button className="btn btn-primary" style={{flex:1}} onClick={save} disabled={saving}>{saving?"Αποθήκευση…":"Δημοσίευση"}</button>
+              <button className="btn btn-ghost" onClick={()=>setF(null)}>Ακύρωση</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -4826,6 +5505,7 @@ export default function App() {
 
   const [pushNotifs, setPushNotifs] = useState([]);
   const [showNotifPanel, setShowNotifPanel] = useState(false);
+  const [showPw, setShowPw] = useState(false);
   const [ptMsgsForPanel, setPtMsgsForPanel] = useState(PT_MESSAGES.list);
 
   // Keep the bell panel in sync with the shared parent-teacher message store
@@ -4873,6 +5553,7 @@ export default function App() {
   },[user]);
 
   const logout = async () => {
+    URL_CACHE.clear();
     if(sb){
       if(dirty.current || flushing.current){ try { await runFlush(); } catch {} }
       try { await sb.auth.signOut(); } catch {}
@@ -4902,10 +5583,12 @@ export default function App() {
           <div className="topbar-l"><h1>Ονειροχώρα</h1><p>Καλωσήρθατε, {user.name}</p></div>
           <div className="topbar-r">
             <span className="top-date"><Ico n="calendar" s={14}/>{new Date().toLocaleDateString("el-GR")}</span>
+            <button className="sb-logout" style={{width:"auto",padding:"8px 16px",background:"#fff",color:"var(--text2)",border:"1px solid var(--beige3)"}} onClick={()=>setShowPw(true)}><Ico n="key" s={16}/>Κωδικός</button>
             <button className="sb-logout" style={{width:"auto",padding:"8px 16px",background:"#fff",color:"var(--text2)",border:"1px solid var(--beige3)"}} onClick={logout}><Ico n="logout" s={16}/>Έξοδος</button>
           </div>
         </div>
         <div className="parent-content"><ParentPortal user={user} kids={kids}/></div>
+        {showPw && <ChangePassword user={user} onClose={()=>setShowPw(false)}/>}
       </div>
     </>
   );
@@ -4914,13 +5597,16 @@ export default function App() {
     { key:"dashboard",    ico:"home",  label:"Αρχική",             roles:["admin","secretary","teacher"] },
     { key:"mitroo",       ico:"clipboard",  label:"Μητρώο",              roles:["admin","secretary","teacher"] },
     { key:"parousies",    ico:"check",   label:"Παρουσίες",           roles:["admin","secretary","teacher"] },
-    { key:"deltion",      ico:"filetext",  label:"Ημερήσιο Δελτίο",    roles:["teacher","admin"] },
+    { key:"deltion",      ico:"filetext",  label:"Ημερήσιο Δελτίο",    roles:["teacher","admin","secretary"] },
+    { key:"istoriko",     ico:"clock",  label:"Ιστορικό",            roles:["admin","secretary"] },
     { key:"gallery",      ico:"image",  label:"Gallery",             roles:["admin","secretary","teacher"] },
+    { key:"anakoinoseis", ico:"megaphone",  label:"Ανακοινώσεις",    roles:["admin","secretary","teacher"] },
     { key:"epikoinonia",  ico:"message",   label:"Επικοινωνία",         roles:["admin","secretary","teacher"] },
     { key:"calendar",     ico:"calendar",  label:"Ημερολόγιο",          roles:["admin","secretary","teacher"] },
     { key:"dromologia",   ico:"bus",  label:"Δρομολόγια",          roles:["admin","secretary"] },
     { key:"oikonomika",   ico:"euro",   label:"Οικονομικά",          roles:["admin","secretary"] },
     { key:"programma",    ico:"grid",  label:"Πρόγραμμα",           roles:["admin","secretary","teacher"] },
+    { key:"menu",         ico:"utensils",  label:"Μενού φαγητού",   roles:["admin","secretary","teacher"] },
     { key:"anafores",     ico:"chart",  label:"Αναφορές",            roles:["admin","secretary"] },
     { key:"tmimata",      ico:"smile",  label:"Τμήματα",              roles:["admin"] },
     { key:"xristes",      ico:"users",  label:"Χρήστες",              roles:["admin"] },
@@ -4930,6 +5616,7 @@ export default function App() {
     dashboard:"Αρχική", mitroo:"Μητρώο", parousies:"Παρουσίες",
     deltion:"Ημερήσιο Δελτίο", gallery:"Gallery Φωτογραφιών", epikoinonia:"Επικοινωνία",
     calendar:"Ημερολόγιο", dromologia:"Δρομολόγια",
+    istoriko:"Ιστορικό", anakoinoseis:"Ανακοινώσεις", menu:"Μενού φαγητού",
     oikonomika:"Οικονομικά", programma:"Πρόγραμμα", anafores:"Αναφορές",
     tmimata:"Τμήματα", xristes:"Διαχείριση Χρηστών",
   };
@@ -4941,6 +5628,7 @@ export default function App() {
     epikoinonia:"Μηνύματα προς γονείς", calendar:"Εκδηλώσεις & ημερολόγιο",
     academy:"Εκπαιδευτικό υλικό", dromologia:"Διαχείριση δρομολογίων",
     oikonomika:"Δίδακτρα & πληρωμές", programma:"Εβδομαδιαίο πρόγραμμα",
+    istoriko:"Απουσίες & ημερήσια δελτία ανά μήνα", anakoinoseis:"Ενημερώσεις προς όλους", menu:"Εβδομαδιαίο μενού",
     anafores:"Στατιστικά & εξαγωγές",
     xristes:"Λογαριασμοί προσωπικού & γονέων",
   };
@@ -4980,7 +5668,10 @@ export default function App() {
               </div>
             ))}
           </nav>
-          <div className="sb-foot"><button className="sb-logout" onClick={logout} title="Αποσύνδεση"><Ico n="logout" s={17}/><span className="sb-logout-label">Αποσύνδεση</span></button></div>
+          <div className="sb-foot">
+            <button className="sb-logout" onClick={()=>setShowPw(true)} title="Αλλαγή κωδικού" style={{marginBottom:6}}><Ico n="key" s={17}/><span className="sb-logout-label">Αλλαγή κωδικού</span></button>
+            <button className="sb-logout" onClick={logout} title="Αποσύνδεση"><Ico n="logout" s={17}/><span className="sb-logout-label">Αποσύνδεση</span></button>
+          </div>
         </div>
 
         {/* MAIN */}
@@ -5057,18 +5748,22 @@ export default function App() {
             {page==="mitroo"      && <Paidia      user={user} kids={kids} setKids={setKids} onDeleteKid={onDeleteKid} onCreateParent={DEMO ? (async()=>{}) : (d=>sbAdmin("create",{ ...d, child_ids:[d.child_id], role:"parent", initials:(d.name||"?").split(" ").map(w=>w[0]).join("").slice(0,2).toUpperCase() }))}/>}
             {page==="parousies"   && <Parousies   user={user} kids={kids} setKids={setKids}/>}
             {page==="deltion"     && <Deltion     user={user} kids={kids} setKids={setKids}/>}
-            {page==="gallery"     && <Gallery     user={user}/>}
+            {page==="gallery"     && <Gallery     user={user} kids={kids}/>}
+            {page==="istoriko"    && <Istoriko    user={user} kids={kids}/>}
+            {page==="anakoinoseis" && <Anakoinoseis user={user}/>}
+            {page==="menu"        && <Menou       user={user}/>}
             {page==="epikoinonia" && <Epikoinonia user={user} kids={kids}/>}
             {page==="calendar"    && <Calendar    user={user}/>}
             {page==="dromologia"  && <Dromologia/>}
             {page==="oikonomika"  && <Oikonomika  user={user} kids={kids} setKids={setKids}/>}
-            {page==="programma"   && <Programma/>}
+            {page==="programma"   && <Programma user={user}/>}
             {page==="anafores"    && <Anafores    kids={kids} user={user} users={users}/>}
             {page==="tmimata"     && <Tmimata user={user} kids={kids} setKids={setKids} users={users} reload={reloadTmimata} onDeleteKid={onDeleteKid}/>}
             {page==="xristes"     && <Xristes     users={users} setUsers={setUsers} currentUser={user} kids={kids} reloadUsers={reloadUsers}/>}
           </div>
         </div>
       </div>
+      {showPw && <ChangePassword user={user} onClose={()=>setShowPw(false)}/>}
     </>
   );
 }
