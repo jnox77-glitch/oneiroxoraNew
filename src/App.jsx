@@ -977,6 +977,33 @@ const normReport = (r) => {
 const SLEEP_OPTS = ["15 λεπτά","30 λεπτά","45 λεπτά","1 ώρα","1:15","1:30","1:45","2 ώρες","2:15","2:30","2:45","3 ώρες","Δεν κοιμήθηκε"];
 const MOOD_OPTS = ["😊 Χαρούμενο","😄 Πολύ χαρούμενο","😐 Ουδέτερο","😴 Κουρασμένο"];
 
+
+// ─── ΕΙΔΟΠΟΙΗΣΗ ΝΕΑΣ ΕΚΔΟΣΗΣ (για κινητά που κρατούν παλιά έκδοση στη μνήμη) ──────────────
+(function installUpdateWatcher(){
+  if(typeof window==="undefined" || window.__oneiroUpd || new URLSearchParams(location.search).has("demo")) return;
+  window.__oneiroUpd = true;
+  const mine = ()=>{ const s=[...document.scripts].map(x=>x.src||"").find(x=>/assets\/index-[^/]+\.js/.test(x)); const m=s&&s.match(/assets\/(index-[^/?]+\.js)/); return m?m[1]:null; };
+  const cur = mine(); if(!cur) return;       // δεν είναι παραγωγική έκδοση
+  let shown=false;
+  const check = async ()=>{
+    if(shown) return;
+    try{
+      const r = await fetch("/?_="+Date.now(),{ cache:"no-store" }); const t = await r.text();
+      const m = t.match(/assets\/(index-[^"'/?]+\.js)/);
+      if(m && m[1]!==cur){
+        shown=true;
+        const d=document.createElement("div");
+        d.style.cssText="position:fixed;left:12px;right:12px;bottom:14px;z-index:5000;background:#1F5C2E;color:#fff;border-radius:14px;padding:12px 16px;font:600 14px DM Sans,Arial,sans-serif;display:flex;align-items:center;gap:12px;box-shadow:0 8px 30px rgba(0,0,0,.3)";
+        d.innerHTML='<span style="flex:1">🔄 Υπάρχει νέα έκδοση της εφαρμογής</span><button style="background:#fff;color:#1F5C2E;border:none;border-radius:10px;padding:8px 14px;font-weight:700;cursor:pointer">Ανανέωση</button>';
+        d.querySelector("button").onclick=()=>location.reload();
+        document.body.appendChild(d);
+      }
+    }catch{}
+  };
+  document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible") check(); });
+  setInterval(check, 5*60*1000);
+  setTimeout(check, 4000);
+})();
 // ─── ΒΟΗΘΗΤΙΚΑ: ΡΥΘΜΙΣΕΙΣ, ΖΩΝΤΑΝΑ ΔΕΔΟΜΕΝΑ, ΑΡΧΕΙΑ (Storage) ─────────────────────────
 const GR_DAYS = ["Δευτέρα","Τρίτη","Τετάρτη","Πέμπτη","Παρασκευή"];
 const LOCAL_SETTINGS = {};          // μόνο για τη δοκιμαστική λειτουργία (χωρίς βάση)
