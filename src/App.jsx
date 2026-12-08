@@ -5266,13 +5266,45 @@ function Menou({user}) {
 function Anakoinoseis({user}) {
   const canPost = isOfficeRole(user);
   const { rows, setRows, ready, err, reload } = useLiveRows("announcements", q=>q.select("*").order("pinned",{ascending:false}).order("created_at",{ascending:false}).order("id",{ascending:false}), []);
-  const [f,setF] = useState(null);   // {id?,title,body,pinned}
+  const [f,setF] = useState(null);   // {id?,title,body,pinned,media}
   const [saving,setSaving] = useState(false);
+  const [busy,setBusy] = useState(false);
+  const [view,setView] = useState(null); // {items,index} για μεγάλη προβολή
+  const freshRef = useRef([]), removedRef = useRef([]);
+  const fileRef = useRef();
+  const allPaths = rows.flatMap(r=>(r.media||[]).map(m=>m.path)).concat((f?.media||[]).map(m=>m.path));
+  const urls = useSignedUrls(allPaths);
+  const openNew = ()=>{ freshRef.current=[]; removedRef.current=[]; setF({title:"",body:"",pinned:false,media:[]}); };
+  const openEdit = (r)=>{ freshRef.current=[]; removedRef.current=[]; setF({id:r.id,title:r.title,body:r.body||"",pinned:!!r.pinned,media:[...(r.media||[])]}); };
+  const closeForm = async ()=>{
+    if(busy) return;
+    const orphans = freshRef.current.slice(); freshRef.current=[]; removedRef.current=[]; setF(null);
+    for(const p of orphans) await removeMediaFile(p);
+  };
+  const addFiles = async (e)=>{
+    const files=[...(e.target.files||[])]; e.target.value=""; if(!files.length) return;
+    setBusy(true); const added=[], errs=[];
+    for(const file of files){
+      try{ const m = await uploadMedia("announcements", file); if(m.path) freshRef.current.push(m.path); added.push(m); }
+      catch(er){ errs.push(`${file.name}: ${er.message||er}`); }
+    }
+    setF(cur=>cur?{...cur,media:[...(cur.media||[]),...added]}:cur); setBusy(false);
+    if(errs.length) alert("Δεν ανέβηκαν:\n"+errs.join("\n"));
+  };
+  const removeMedia = (i)=>{
+    const m=f.media[i]; if(!m) return;
+    if(m.path){
+      if(freshRef.current.includes(m.path)){ freshRef.current=freshRef.current.filter(p=>p!==m.path); removeMediaFile(m.path); }
+      else removedRef.current.push(m.path);
+    }
+    setF({...f,media:f.media.filter((_,j)=>j!==i)});
+  };
   const save = async ()=>{
+    if(busy){ alert("Περιμένετε να ολοκληρωθεί το ανέβασμα."); return; }
     if(!f.title.trim()){ alert("Γράψτε έναν τίτλο."); return; }
     setSaving(true);
     try{
-      const rec = { title:f.title.trim(), body:f.body||"", pinned:!!f.pinned };
+      const rec = { title:f.title.trim(), body:f.body||"", pinned:!!f.pinned, media:f.media||[] };
       if(!sb){
         if(f.id) setRows(rows.map(r=>r.id===f.id?{...r,...rec}:r));
         else setRows([{ id:Date.now(), ...rec, author_name:user.name, created_at:new Date().toISOString() },...rows]);
@@ -5281,7 +5313,9 @@ function Anakoinoseis({user}) {
       } else {
         const { error } = await sb.from("announcements").insert({ ...rec, author_name:user.name }); if(error) throw error; reload();
       }
+      const gone = removedRef.current.slice(); freshRef.current=[]; removedRef.current=[];
       setF(null);
+      for(const p of gone) await removeMediaFile(p);
     }catch(e){ alert("Δεν αποθηκεύτηκε: "+(e.message||e)); }
     setSaving(false);
   };
@@ -5289,12 +5323,14 @@ function Anakoinoseis({user}) {
     if(!window.confirm(`Διαγραφή της ανακοίνωσης «${r.title}»;`)) return;
     if(!sb){ setRows(rows.filter(x=>x.id!==r.id)); return; }
     const { error } = await sb.from("announcements").delete().eq("id",r.id);
-    if(error) alert("Δεν διαγράφηκε: "+error.message); else reload();
+    if(error){ alert("Δεν διαγράφηκε: "+error.message); return; }
+    for(const m of (r.media||[])) await removeMediaFile(m.path);
+    reload();
   };
   const sorted = [...rows].sort((a,b)=> (b.pinned?1:0)-(a.pinned?1:0) || String(b.created_at).localeCompare(String(a.created_at)));
   return (
     <div className="page-in">
-      {canPost && <div style={{marginBottom:14}}><button className="btn btn-primary" onClick={()=>setF({title:"",body:"",pinned:false})}>📢 Νέα ανακοίνωση</button></div>}
+      {canPost && <div style={{marginBottom:14}}><button className="btn btn-primary" onClick={openNew}>📢 Νέα ανακοίνωση</button></div>}
       {err && <div style={{fontSize:12,color:"var(--red)",marginBottom:10}}>Δεν φορτώθηκαν οι ανακοινώσεις: {err}</div>}
       {ready && sorted.length===0 && (
         <div style={{textAlign:"center",padding:"44px 20px",background:"var(--white)",borderRadius:"var(--radius)",border:"1.5px dashed var(--beige3)"}}>
@@ -5307,23 +5343,42 @@ function Anakoinoseis({user}) {
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:5,flexWrap:"wrap"}}>
             <span style={{fontSize:16}}>{r.pinned?"📌":"📢"}</span>
             <span style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:15,flex:1}}>{r.title}</span>
-            {canPost && <button className="btn btn-ghost btn-sm" onClick={()=>setF({id:r.id,title:r.title,body:r.body||"",pinned:!!r.pinned})}>✏️</button>}
+            {canPost && <button className="btn btn-ghost btn-sm" onClick={()=>openEdit(r)}>✏️</button>}
             {canPost && <button className="btn btn-danger btn-sm" onClick={()=>del(r)}>🗑️</button>}
           </div>
           {r.body && <div style={{fontSize:13,color:"var(--text2)",whiteSpace:"pre-wrap",marginBottom:6}}>{r.body}</div>}
+          {(r.media||[]).length>0 && (
+            <div className="media-grid" style={{margin:"8px 0 10px"}} onContextMenu={e=>e.preventDefault()}>
+              {r.media.map((m,i)=><SecureMedia key={(m.path||m.url||"")+i} m={m} url={m.path?urls[m.path]:m.url} onOpen={()=>setView({items:r.media,index:i})} label="🔒 Μόνο προβολή"/>)}
+            </div>
+          )}
           <div style={{fontSize:11,color:"var(--text3)"}}>{new Date(r.created_at).toLocaleDateString("el-GR",{day:"numeric",month:"long",year:"numeric"})}{r.author_name?` · ${r.author_name}`:""}</div>
         </div>
       ))}
+      {view && <Lightbox items={view.items} index={view.index} urls={urls} onClose={()=>setView(null)} onIndex={i=>setView({...view,index:i})}/>}
       {f && (
-        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setF(null)}>
+        <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&closeForm()}>
           <div className="modal">
-            <div className="modal-title">{f.id?"✏️ Επεξεργασία ανακοίνωσης":"📢 Νέα ανακοίνωση"}<button className="modal-close" onClick={()=>setF(null)}>✕</button></div>
+            <div className="modal-title">{f.id?"✏️ Επεξεργασία ανακοίνωσης":"📢 Νέα ανακοίνωση"}<button className="modal-close" onClick={closeForm}>✕</button></div>
             <div className="fgroup"><label className="flabel">Τίτλος</label><input className="finput" value={f.title} onChange={e=>setF({...f,title:e.target.value})} placeholder="π.χ. Κλειστά την Παρασκευή"/></div>
             <div className="fgroup"><label className="flabel">Κείμενο</label><textarea className="finput" rows={6} value={f.body} onChange={e=>setF({...f,body:e.target.value})} style={{width:"100%",resize:"vertical"}}/></div>
+            <div className="fgroup">
+              <label className="flabel">Φωτογραφίες (προαιρετικά)</label>
+              <div className="media-drop" onClick={()=>!busy&&fileRef.current.click()} style={{padding:"14px 10px"}}>
+                <div style={{fontSize:24,marginBottom:4}}>{busy?"⏳":"📷"}</div>
+                <div style={{fontWeight:600,fontSize:13}}>{busy?"Ανεβαίνουν τα αρχεία… περιμένετε":"Πατήστε για να προσθέσετε φωτογραφίες"}</div>
+                <input ref={fileRef} type="file" multiple accept="image/*" style={{display:"none"}} onChange={addFiles}/>
+              </div>
+              {(f.media||[]).length>0 && (
+                <div className="media-grid" style={{marginTop:10}} onContextMenu={e=>e.preventDefault()}>
+                  {f.media.map((m,i)=><SecureMedia key={(m.path||m.url||"")+i} m={m} url={m.path?urls[m.path]:m.url} onRemove={()=>removeMedia(i)}/>)}
+                </div>
+              )}
+            </div>
             <label style={{display:"flex",alignItems:"center",gap:8,fontSize:13,marginBottom:14,cursor:"pointer"}}><input type="checkbox" checked={f.pinned} onChange={e=>setF({...f,pinned:e.target.checked})}/> 📌 Καρφίτσωμα στην κορυφή</label>
             <div style={{display:"flex",gap:10}}>
-              <button className="btn btn-primary" style={{flex:1}} onClick={save} disabled={saving}>{saving?"Αποθήκευση…":"Δημοσίευση"}</button>
-              <button className="btn btn-ghost" onClick={()=>setF(null)}>Ακύρωση</button>
+              <button className="btn btn-primary" style={{flex:1}} onClick={save} disabled={saving||busy}>{saving?"Αποθήκευση…":"Δημοσίευση"}</button>
+              <button className="btn btn-ghost" onClick={closeForm}>Ακύρωση</button>
             </div>
           </div>
         </div>
