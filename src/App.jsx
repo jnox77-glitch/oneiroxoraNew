@@ -4227,7 +4227,7 @@ function ParentPortal({user, kids}) {
         ))}
 
         {tab==="anakoinoseis" && <Anakoinoseis user={user}/>}
-        {tab==="programma" && <Programma user={user}/>}
+        {tab==="programma" && <Programma user={user} child={child}/>}
         {tab==="menu" && <Menou user={user}/>}
 
         {tab==="gallery"&&(
@@ -5161,11 +5161,16 @@ function Anafores({kids, user, users=[]}) {
 const DEFAULT_PROG={"Δευτέρα":["Πρωινό 08:00","Ελεύθερο παιχνίδι 09:00","Κύκλος 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Απόγευμα 15:00"],"Τρίτη":["Πρωινό 08:00","Μουσική 09:30","Τέχνη 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Εξωτερικό 15:00"],"Τετάρτη":["Πρωινό 08:00","Γυμναστική 09:00","Παιχνίδι 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Ανάγνωση 15:30"],"Πέμπτη":["Πρωινό 08:00","Θέατρο 09:30","Αγγλικά 10:30","Μεσημεριανό 12:00","Ύπνος 13:00","Παιχνίδι 15:00"],"Παρασκευή":["Πρωινό 08:00","Ελεύθερο 09:00","Μαγειρική 10:00","Μεσημεριανό 12:00","Ύπνος 13:00","Εκδηλώσεις 15:00"]};
 const isOfficeRole = (u) => !!u && (u.role==="admin"||u.role==="secretary");
 
-function Programma({user}) {
-  const canEdit = isOfficeRole(user);
-  const [prog,saveProg,ready] = useSetting("program", DEFAULT_PROG);
+const PROG_TYPES = { vrefiko:{ label:"👶 Βρεφικό", title:"Πρόγραμμα Βρεφικού" }, paidiko:{ label:"🧒 Παιδικό", title:"Πρόγραμμα Παιδικού" } };
+const EMPTY_PROG = { "Δευτέρα":[], "Τρίτη":[], "Τετάρτη":[], "Πέμπτη":[], "Παρασκευή":[] };
+
+// Ένα πρόγραμμα (Βρεφικό ή Παιδικό)
+function ProgramBoard({ type, canEdit }) {
+  const [prog,saveProg] = useSetting("program_"+type, EMPTY_PROG);
   const [edit,setEdit] = useState(false), [draft,setDraft] = useState({}), [saving,setSaving] = useState(false);
-  const startEdit = ()=>{ const d={}; GR_DAYS.forEach(day=>{ d[day]=((prog&&prog[day])||[]).join("\n"); }); setDraft(d); setEdit(true); };
+  const cur = prog || EMPTY_PROG;
+  const hasAny = GR_DAYS.some(d=>(cur[d]||[]).length>0);
+  const startEdit = ()=>{ const d={}; GR_DAYS.forEach(day=>{ d[day]=(cur[day]||[]).join("\n"); }); setDraft(d); setEdit(true); };
   const doSave = async ()=>{
     setSaving(true);
     try{
@@ -5174,32 +5179,49 @@ function Programma({user}) {
     }catch(e){ alert("Δεν αποθηκεύτηκε: "+(e.message||e)); }
     setSaving(false);
   };
-  const cur = prog || DEFAULT_PROG;
+  return (
+    <div className="card" style={{marginBottom:20}}>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10,marginBottom:12}}>
+        <div className="card-title" style={{margin:0}}><Ico n="calendar" s={16}/>{PROG_TYPES[type].title}</div>
+        {canEdit && !edit && <button className="btn btn-primary btn-sm" onClick={startEdit}>✏️ Επεξεργασία προγράμματος</button>}
+        {canEdit && edit && (
+          <div style={{display:"flex",gap:8}}>
+            <button className="btn btn-primary btn-sm" onClick={doSave} disabled={saving}>{saving?"Αποθήκευση…":"💾 Αποθήκευση"}</button>
+            <button className="btn btn-ghost btn-sm" onClick={()=>setEdit(false)}>Ακύρωση</button>
+          </div>
+        )}
+      </div>
+      {edit && <p style={{fontSize:12,color:"var(--text3)",marginBottom:10}}>Γράψτε μία δραστηριότητα σε κάθε γραμμή (π.χ. «Μουσική 09:30»). Ό,τι αλλάξετε το βλέπουν αμέσως και οι γονείς.</p>}
+      {!edit && !hasAny && <div style={{fontSize:13,color:"var(--text3)",padding:"8px 0 14px"}}>{canEdit?"Δεν έχει συμπληρωθεί ακόμα πρόγραμμα. Πατήστε «Επεξεργασία προγράμματος».":"Το πρόγραμμα δεν έχει αναρτηθεί ακόμα."}</div>}
+      <div className="prog-grid" style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:10}}>
+        {GR_DAYS.map(day=>(
+          <div key={day} style={{background:"var(--beige)",borderRadius:12,padding:13}}>
+            <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:12,color:"var(--green)",textAlign:"center",marginBottom:10,paddingBottom:8,borderBottom:"1px solid var(--beige3)"}}>{day}</div>
+            {edit
+              ? <textarea className="finput" rows={8} value={draft[day]||""} onChange={e=>setDraft({...draft,[day]:e.target.value})} style={{width:"100%",fontSize:11,resize:"vertical"}}/>
+              : (cur[day]||[]).map((item,i)=><div key={i} style={{fontSize:11,padding:"5px 9px",borderRadius:7,marginBottom:5,background:"var(--green3)",color:"var(--green)",fontWeight:500}}>{item}</div>)}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Πρόγραμμα: ένα για Βρεφικό, ένα για Παιδικό. Ο γονέας βλέπει μόνο του παιδιού του.
+function Programma({user, child}) {
+  const canEdit = isOfficeRole(user);
+  const childType = child ? (TMIMATA.find(t=>t.id===child.tmima)?.type) : null;
+  const myType = user.role==="teacher" ? (TMIMATA.find(t=>t.id===user.tmima_id)?.type) : null;
+  const [tab,setTab] = useState(myType||"vrefiko");
+  const shown = childType || tab;
   return (
     <div className="page-in">
-      <div className="card" style={{marginBottom:20}}>
-        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:10,marginBottom:12}}>
-          <div className="card-title" style={{margin:0}}><Ico n="calendar" s={16}/>Εβδομαδιαίο πρόγραμμα</div>
-          {canEdit && !edit && <button className="btn btn-primary btn-sm" onClick={startEdit}>✏️ Επεξεργασία προγράμματος</button>}
-          {canEdit && edit && (
-            <div style={{display:"flex",gap:8}}>
-              <button className="btn btn-primary btn-sm" onClick={doSave} disabled={saving}>{saving?"Αποθήκευση…":"💾 Αποθήκευση"}</button>
-              <button className="btn btn-ghost btn-sm" onClick={()=>setEdit(false)}>Ακύρωση</button>
-            </div>
-          )}
+      {!childType && (
+        <div className="pill-row" style={{marginBottom:14}}>
+          {Object.keys(PROG_TYPES).map(k=><div key={k} className={`pill ${tab===k?"sel":""}`} onClick={()=>setTab(k)}>{PROG_TYPES[k].label}</div>)}
         </div>
-        {edit && <p style={{fontSize:12,color:"var(--text3)",marginBottom:10}}>Γράψτε μία δραστηριότητα σε κάθε γραμμή (π.χ. «Μουσική 09:30»). Ό,τι αλλάξετε το βλέπουν αμέσως και οι γονείς.</p>}
-        <div className="prog-grid" style={{display:"grid",gridTemplateColumns:"repeat(5,1fr)",gap:10}}>
-          {GR_DAYS.map(day=>(
-            <div key={day} style={{background:"var(--beige)",borderRadius:12,padding:13}}>
-              <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:12,color:"var(--green)",textAlign:"center",marginBottom:10,paddingBottom:8,borderBottom:"1px solid var(--beige3)"}}>{day}</div>
-              {edit
-                ? <textarea className="finput" rows={8} value={draft[day]||""} onChange={e=>setDraft({...draft,[day]:e.target.value})} style={{width:"100%",fontSize:11,resize:"vertical"}}/>
-                : (cur[day]||[]).map((item,i)=><div key={i} style={{fontSize:11,padding:"5px 9px",borderRadius:7,marginBottom:5,background:"var(--green3)",color:"var(--green)",fontWeight:500}}>{item}</div>)}
-            </div>
-          ))}
-        </div>
-      </div>
+      )}
+      <ProgramBoard key={shown} type={shown} canEdit={canEdit}/>
     </div>
   );
 }
