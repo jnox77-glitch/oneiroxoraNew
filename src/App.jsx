@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, Fragment } from "react";
 import { createClient } from "@supabase/supabase-js";
 
 // ─── DATA ────────────────────────────────────────────────────────────────────
@@ -320,6 +320,21 @@ const PT_MESSAGES = {
       return true;
     });
   },
+  // Διόρθωση μηνύματος μετά την αποστολή (μόνο ο αποστολέας· σε ομαδικό μήνυμα διορθώνονται όλα τα αντίτυπα)
+  async edit(ids, text){
+    const set = new Set(ids); const before = this.list.filter(x=>set.has(x.id));
+    const now = new Date().toISOString();
+    this.list = this.list.map(x=>set.has(x.id)?{ ...x, text, edited_at:now }:x);
+    this.notify({ type:"change" });
+    if(!sb) return true;
+    const { error } = await sb.rpc("edit_pt_messages", { p_ids:ids, p_text:text });
+    if(error){
+      const m = new Map(before.map(b=>[b.id,b]));
+      this.list = this.list.map(x=>m.get(x.id)||x); this.notify({ type:"change" });
+      alert("⚠️ Δεν αποθηκεύτηκε η διόρθωση: "+error.message); return false;
+    }
+    return true;
+  },
   markRead(id){
     this.list = this.list.map(x=>x.id===id?{ ...x, read:true }:x);
     this.notify({ type:"change" });
@@ -337,6 +352,59 @@ const PT_MESSAGES = {
   },
   subscribe(fn){ this.subs.push(fn); return ()=>{ this.subs = this.subs.filter(f=>f!==fn); }; },
 };
+// ─── ΣΥΝΟΜΙΛΙΑ ΠΡΟΣΩΠΙΚΟΥ (Διοίκηση · Γραμματεία · Δασκάλες) ───────────────────
+// to_user κενό = «Όλο το προσωπικό», αλλιώς ιδιωτική συνομιλία δύο ατόμων
+const STAFF_CHAT = {
+  list: [], subs: [], me: null,
+  notify(evt){ this.subs.forEach(fn=>{ try{ fn(evt); }catch(e){} }); },
+  subscribe(fn){ this.subs.push(fn); return ()=>{ this.subs = this.subs.filter(f=>f!==fn); }; },
+  setAll(rows, me){ this.list = rows; this.me = me ?? null; this.notify({ type:"reset" }); },
+  async load(me){
+    this.me = me;
+    if(!sb){ this.setAll(this.list, me); return; }
+    const { data, error } = await sb.from("staff_messages").select("*").order("created_at",{ascending:false}).limit(500);
+    if(error){ console.error(error); return; }
+    this.setAll((data||[]).reverse(), me);
+  },
+  async send(toUser, text, fromName){
+    const tmp = { id:"tmp-"+Date.now()+"-"+Math.random(), from_user:this.me, from_name:fromName, to_user:toUser||null, text, read_by:[], created_at:new Date().toISOString(), _pending:true };
+    this.list = [...this.list, tmp]; this.notify({ type:"local" });
+    if(!sb){ this.list = this.list.map(x=>x.id===tmp.id?{ ...tmp, id:Date.now(), _pending:false }:x); this.notify({ type:"change" }); return true; }
+    const { data, error } = await sb.from("staff_messages").insert({ from_name:fromName, to_user:toUser||null, text }).select().single();
+    if(error){
+      this.list = this.list.filter(x=>x.id!==tmp.id); this.notify({ type:"reset" });
+      alert("⚠️ Το μήνυμα ΔΕΝ στάλθηκε: "+error.message); return false;
+    }
+    this.list = this.list.filter(x=>x.id!==data.id).map(x=>x.id===tmp.id?data:x); this.notify({ type:"change" });
+    notifyPush([data.id], "staff");
+    return true;
+  },
+  async edit(id, text){
+    const old = this.list.find(x=>x.id===id); if(!old) return false;
+    this.list = this.list.map(x=>x.id===id?{ ...x, text, edited_at:new Date().toISOString() }:x); this.notify({ type:"change" });
+    if(!sb) return true;
+    const { error } = await sb.rpc("edit_staff_message", { p_id:id, p_text:text });
+    if(error){ this.list = this.list.map(x=>x.id===id?old:x); this.notify({ type:"change" }); alert("⚠️ Δεν αποθηκεύτηκε η διόρθωση: "+error.message); return false; }
+    return true;
+  },
+  receive(row){
+    if(row.from_user===this.me) return;                 // τα δικά μας μηνύματα τα έχουμε ήδη
+    if(this.list.some(x=>x.id===row.id)) return;
+    this.list = [...this.list, row]; this.notify({ type:"new", msg:row });
+  },
+  receiveUpdate(row){ this.list = this.list.map(x=>x.id===row.id?{ ...x, ...row }:x); this.notify({ type:"change" }); },
+  convKey(m){ if(!m.to_user) return "all"; return m.from_user===this.me ? m.to_user : m.from_user; },
+  isUnread(m){ return m.from_user!==this.me && !(m.read_by||[]).includes(this.me) && (!m.to_user || m.to_user===this.me); },
+  unreadCount(){ return this.list.filter(m=>this.isUnread(m)).length; },
+  markRead(key){
+    let changed = false;
+    this.list = this.list.map(m=>{ if(this.isUnread(m) && this.convKey(m)===key){ changed = true; return { ...m, read_by:[...(m.read_by||[]), this.me] }; } return m; });
+    if(!changed) return;
+    this.notify({ type:"change" });
+    if(sb) sb.rpc("mark_staff_read", { p_other: key==="all" ? null : key }).then(({ error })=>{ if(error) console.error(error); });
+  },
+};
+
 if(DEMO){
   const demoTexts=["Καλημέρα, θα έρθω να το πάρω νωρίτερα σήμερα, γύρω στις 13:00.","Το παιδί είχε λίγο πυρετό χθες το βράδυ. Παρακαλώ να το προσέχετε.","Ευχαριστούμε πολύ για τις φωτογραφίες, ήταν υπέροχες!"];
   PT_MESSAGES.list = KIDS0.slice(3,6).map((k,i)=>{ const t=TMIMATA.find(x=>x.id===k.tmima); return {
@@ -785,6 +853,51 @@ tbody tr:hover td { background:var(--beige); }
   font-weight:600; text-align:center; padding:4px; z-index:4;
 }
 .media-thumb:hover .no-dl-hover { background:rgba(0,0,0,.5); opacity:1; }
+
+/* ── EMOJI / ΔΙΟΡΘΩΣΗ ΜΗΝΥΜΑΤΩΝ ── */
+.emoji-wrap { position:relative; }
+.emoji-btn { position:absolute; right:8px; bottom:9px; width:32px; height:32px; border-radius:10px; border:none; background:transparent;
+  font-size:19px; line-height:1; cursor:pointer; opacity:.75; transition:all .15s; }
+.emoji-btn:hover, .emoji-btn.on { opacity:1; background:var(--beige2); }
+.emoji-pop { position:absolute; right:0; bottom:calc(100% + 6px); z-index:60; background:#fff; border:1px solid var(--beige3); border-radius:16px;
+  box-shadow:0 10px 32px rgba(0,0,0,.16); padding:8px; display:grid; grid-template-columns:repeat(8,1fr); gap:2px; width:min(320px,84vw); }
+.emoji-pop button { border:none; background:none; font-size:22px; line-height:1; padding:6px 0; border-radius:8px; cursor:pointer; }
+.emoji-pop button:hover { background:var(--beige2); }
+.msg-edit-link { border:none; background:none; color:var(--green); font-size:11px; font-weight:600; cursor:pointer; padding:0; font-family:inherit; }
+
+/* ── ΣΥΝΟΜΙΛΙΑ ΠΡΟΣΩΠΙΚΟΥ ── */
+.sc-shell { display:flex; padding:0 !important; overflow:hidden; height:calc(100vh - 190px); min-height:460px; }
+.sc-list { width:300px; flex-shrink:0; border-right:1px solid var(--beige3); overflow-y:auto; background:var(--beige); }
+.sc-conv { display:flex; align-items:center; gap:10px; width:100%; padding:10px 12px; border:none; background:none; cursor:pointer; font-family:inherit;
+  border-bottom:1px solid rgba(0,0,0,.04); color:var(--text); }
+.sc-conv:hover { background:rgba(45,106,45,.05); }
+.sc-conv.on { background:#fff; box-shadow:inset 3px 0 0 var(--green); }
+.sc-unread { background:var(--green); color:#fff; border-radius:999px; font-size:10.5px; font-weight:700; min-width:19px; height:19px; padding:0 5px;
+  display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
+.sc-pane { flex:1; display:flex; flex-direction:column; min-width:0; background:#fff; }
+.sc-head { display:flex; align-items:center; gap:10px; padding:11px 14px; border-bottom:1px solid var(--beige3); }
+.sc-back { border:none; background:var(--beige2); width:34px; height:34px; border-radius:10px; font-size:24px; line-height:1; cursor:pointer; color:var(--green); flex-shrink:0; }
+.sc-body { flex:1; overflow-y:auto; padding:14px 14px 6px; background:linear-gradient(180deg,#FAF8F3,#F6F3EC); }
+.sc-day { text-align:center; margin:10px 0; }
+.sc-day span { background:rgba(255,255,255,.9); border:1px solid var(--beige3); color:var(--text3); font-size:11px; padding:3px 11px; border-radius:999px; text-transform:capitalize; }
+.sc-row { display:flex; margin-bottom:6px; }
+.sc-row.mine { justify-content:flex-end; }
+.sc-msg { max-width:78%; background:#fff; border:1px solid var(--beige3); border-radius:16px 16px 16px 5px; padding:8px 12px 6px; box-shadow:0 1px 2px rgba(0,0,0,.04); }
+.sc-msg.mine { background:var(--green3); border-color:rgba(45,106,45,.18); border-radius:16px 16px 5px 16px; }
+.sc-msg.pending { opacity:.6; }
+.sc-from { font-size:11.5px; font-weight:700; margin-bottom:2px; }
+.sc-text { font-size:14px; line-height:1.5; white-space:pre-wrap; word-break:break-word; color:var(--text); }
+.sc-meta { display:flex; align-items:center; justify-content:flex-end; gap:5px; font-size:10.5px; color:var(--text3); margin-top:3px; }
+.sc-edit { border:none; background:none; font-size:12px; cursor:pointer; padding:0 0 0 2px; opacity:.7; }
+.sc-edit:hover { opacity:1; }
+.sc-compose { display:flex; gap:8px; align-items:flex-end; padding:10px 12px; border-top:1px solid var(--beige3); background:#fff; }
+.sc-compose .finput { min-height:46px; max-height:140px; }
+.sc-send { height:46px; width:52px; justify-content:center; font-size:18px; flex-shrink:0; margin-bottom:6px; }
+@media (max-width:820px){
+  .sc-shell { height:calc(100vh - 150px); height:calc(100dvh - 150px); min-height:400px; }
+  .sc-list { width:100%; border-right:none; }
+  .sc-msg { max-width:86%; }
+}
 
 /* ── ΑΠΟΘΗΚΕΥΣΗ ΦΩΤΟΓΡΑΦΙΩΝ / ΕΙΔΟΠΟΙΗΣΕΙΣ ── */
 .save-media-btn { display:inline-flex; align-items:center; gap:6px; border:1.5px solid var(--green); background:#fff; color:var(--green);
@@ -1280,11 +1393,70 @@ async function dropPushOnLogout(){
     if(sub) await sb.rpc("delete_push_sub", { p_endpoint:sub.endpoint });
   }catch{}
 }
-function notifyPush(ids){
+function notifyPush(ids, kind){
   if(!sb || !ids || !ids.length) return;
-  sb.functions.invoke("send-push", { body:{ action:"send", ids } })
+  sb.functions.invoke("send-push", { body:{ action:"send", ids, kind:kind||"parents" } })
     .then(({ error })=>{ if(error) console.warn("push", error); }).catch(()=>{});
 }
+// ─── EMOJI ΣΤΑ ΜΗΝΥΜΑΤΑ ─────────────────────────────────────────────────────────
+const EMOJIS = "😊 😂 🥰 😍 😘 😉 🙂 🤗 🤔 😮 😅 😢 😭 😴 🤒 🙏 👍 👎 👏 🙌 💪 👌 ✌️ 👋 ❤️ 💚 💛 💙 🧡 💜 🎉 🎂 🎈 🎁 🌟 ⭐ ☀️ 🌧️ ❄️ 🍼 🍎 🍝 🥪 🧸 🎨 📚 ✏️ 🚌 🏡 ⏰ 📅 📸 ✅ ❌ ⚠️ 💊 🩹 👶 👧 👦".split(" ");
+function EmojiTextarea({ value, onChange, rows=3, placeholder, onKeyDown, autoFocus, style }){
+  const ref = useRef(null), wrap = useRef(null), sel = useRef(null);
+  const [open,setOpen] = useState(false);
+  useEffect(()=>{
+    if(!open) return;
+    const h = e=>{ if(wrap.current && !wrap.current.contains(e.target)) setOpen(false); };
+    document.addEventListener("pointerdown",h); return ()=>document.removeEventListener("pointerdown",h);
+  },[open]);
+  const remember = ()=>{ const t=ref.current; if(t) sel.current=[t.selectionStart, t.selectionEnd]; };
+  const insert = (em)=>{
+    const v = value||"";
+    const [a,b] = sel.current || [v.length, v.length];
+    const nv = v.slice(0,a)+em+v.slice(b);
+    const p = a+em.length; sel.current = [p,p];
+    onChange(nv);
+    if(!isTouchDevice()) requestAnimationFrame(()=>{ try{ ref.current.focus({preventScroll:true}); ref.current.setSelectionRange(p,p); }catch{} });
+  };
+  return (
+    <div className="emoji-wrap" ref={wrap}>
+      <textarea ref={ref} className="finput" rows={rows} value={value} placeholder={placeholder} autoFocus={autoFocus}
+        onChange={e=>{ onChange(e.target.value); sel.current=[e.target.selectionStart,e.target.selectionEnd]; }}
+        onSelect={remember} onKeyUp={remember} onClick={remember} onKeyDown={onKeyDown}
+        style={{resize:"vertical",width:"100%",paddingRight:46,...(style||{})}}/>
+      <button type="button" className={"emoji-btn"+(open?" on":"")} onClick={()=>setOpen(o=>!o)} title="Emoji" aria-label="Emoji">😊</button>
+      {open && (
+        <div className="emoji-pop">
+          {EMOJIS.map(e=><button type="button" key={e} onClick={()=>insert(e)}>{e}</button>)}
+        </div>
+      )}
+    </div>
+  );
+}
+function EditMessageModal({ initial, note, onSave, onClose }){
+  const [t,setT] = useState(initial||"");
+  const [busy,setBusy] = useState(false);
+  const save = async ()=>{
+    if(!t.trim() || busy) return;
+    if(t.trim()===String(initial||"").trim()){ onClose(); return; }
+    setBusy(true); const ok = await onSave(t.trim()); setBusy(false);
+    if(ok!==false) onClose();
+  };
+  return (
+    <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="modal">
+        <div className="modal-title">✏️ Διόρθωση μηνύματος<button className="modal-close" onClick={onClose}>✕</button></div>
+        {note && <div style={{fontSize:12,color:"var(--text2)",background:"var(--beige)",borderRadius:10,padding:"8px 12px",marginBottom:12}}>{note}</div>}
+        <div className="fgroup"><EmojiTextarea value={t} onChange={setT} rows={5}/></div>
+        <div style={{fontSize:11.5,color:"var(--text3)",marginBottom:12}}>Μετά τη διόρθωση θα φαίνεται η ένδειξη «επεξεργάστηκε» δίπλα στο μήνυμα.</div>
+        <div style={{display:"flex",gap:10}}>
+          <button className="btn btn-primary" style={{flex:1}} disabled={busy||!t.trim()} onClick={save}>{busy?"Αποθήκευση…":"💾 Αποθήκευση διόρθωσης"}</button>
+          <button className="btn btn-ghost" onClick={onClose}>Ακύρωση</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PushBanner(){
   const [st,setSt] = useState(()=>pushState());
   const [busy,setBusy] = useState(false);
@@ -4104,6 +4276,7 @@ function Epikoinonia({user, kids=[]}) {
   const [body,setBody]=useState("");
   const [sending,setSending]=useState(false);
   const [openBatch,setOpenBatch]=useState({});
+  const [editing,setEditing]=useState(null);   // { ids, text, count }
 
   // Ζωντανά μηνύματα
   useEffect(()=>PT_MESSAGES.subscribe(()=>setPtMsgs([...PT_MESSAGES.list])),[]);
@@ -4202,6 +4375,7 @@ function Epikoinonia({user, kids=[]}) {
                 <div style={{textAlign:"right",flexShrink:0}}>
                   <div style={{fontSize:11,color:"var(--text3)"}}>{m.date}</div>
                   <div style={{fontSize:11,color:"var(--text3)"}}>{m.time}</div>
+                  {m.edited_at&&<div style={{fontSize:10.5,color:"var(--text3)",fontStyle:"italic"}}>✏️ επεξεργάστηκε</div>}
                 </div>
               </div>
               <div style={{fontSize:13,color:"var(--text)",lineHeight:1.6,marginBottom:8,paddingLeft:48,whiteSpace:"pre-wrap"}}>{m.text}</div>
@@ -4209,6 +4383,9 @@ function Epikoinonia({user, kids=[]}) {
                 {tmName(m.tmima)&&<span className="badge b-earth" style={{fontSize:10}}>📚 {tmName(m.tmima)}</span>}
                 {!staff&&m.to_teacher&&<span className="badge b-gray" style={{fontSize:10}}>➡️ {m.to_teacher}</span>}
                 {!staff&&!m.read&&<span className="badge b-red" style={{fontSize:10}}>Μη αναγνωσμένο</span>}
+                {staff&&m.from_user&&m.from_user===user.id&&grpList.every(g=>typeof g.id==="number")&&(
+                  <button className="btn btn-ghost btn-xs" onClick={()=>setEditing({ ids:grpList.map(g=>g.id), text:m.text, count:grpList.length })}>✏️ Διόρθωση</button>
+                )}
                 {staff&&grpList.length>1&&(
                   <button className="btn btn-ghost btn-xs" onClick={()=>setOpenBatch(o=>({...o,[m.batch_id]:!o[m.batch_id]}))}>
                     {openBatch[m.batch_id]?"Απόκρυψη παραληπτών":"Δες παραλήπτες"}
@@ -4227,6 +4404,12 @@ function Epikoinonia({user, kids=[]}) {
         })}
       </div>
 
+      {editing && (
+        <EditMessageModal initial={editing.text}
+          note={editing.count>1 ? `Η διόρθωση θα φανεί και στους ${editing.count} γονείς που το έλαβαν.` : null}
+          onSave={t=>PT_MESSAGES.edit(editing.ids, t)} onClose={()=>setEditing(null)}/>
+      )}
+
       {/* ΑΠΑΝΤΗΣΗ */}
       {replyTo && (
         <div className="modal-bg" onClick={e=>e.target===e.currentTarget&&setReplyTo(null)}>
@@ -4235,7 +4418,7 @@ function Epikoinonia({user, kids=[]}) {
             <div style={{background:"var(--beige)",borderRadius:10,padding:"10px 14px",marginBottom:14,fontSize:12,color:"var(--text2)",fontStyle:"italic"}}>«{replyTo.text}»</div>
             <div className="fgroup">
               <label className="flabel">Η απάντησή σας</label>
-              <textarea className="finput" rows={4} value={replyText} onChange={e=>setReplyText(e.target.value)} placeholder="Γράψτε την απάντησή σας..." style={{resize:"vertical",width:"100%"}}/>
+              <EmojiTextarea rows={4} value={replyText} onChange={setReplyText} placeholder="Γράψτε την απάντησή σας..."/>
             </div>
             <div style={{display:"flex",gap:10}}>
               <button className="btn btn-primary" style={{flex:1}} onClick={()=>{
@@ -4308,7 +4491,7 @@ function Epikoinonia({user, kids=[]}) {
               {targets.length?`Παραλήπτες: ${targets.length} ${targets.length===1?"γονέας":"γονείς"}`:"Δεν έχουν επιλεγεί παραλήπτες"}
             </div>
             <div className="fgroup"><label className="flabel">Μήνυμα</label>
-              <textarea className="finput" rows={5} value={body} onChange={e=>setBody(e.target.value)} placeholder="Γράψτε το μήνυμά σας…" style={{resize:"vertical",width:"100%"}}/>
+              <EmojiTextarea rows={5} value={body} onChange={setBody} placeholder="Γράψτε το μήνυμά σας…"/>
             </div>
             <div style={{display:"flex",gap:10}}>
               <button className="btn btn-primary" style={{flex:1}} disabled={sending||!body.trim()||!targets.length} onClick={send}>{sending?"Αποστολή…":"📤 Αποστολή"}</button>
@@ -4322,6 +4505,149 @@ function Epikoinonia({user, kids=[]}) {
 }
 
 // ─── PORTAL ΓΟΝΕΑ ────────────────────────────────────────────────────────────
+// ─── ΣΥΝΟΜΙΛΙΑ ΠΡΟΣΩΠΙΚΟΥ ────────────────────────────────────────────────────────
+const STAFF_ROLE_LABEL = { admin:"Διοίκηση", secretary:"Γραμματεία", teacher:"Δασκάλα" };
+function useWide(px=820){
+  const [w,setW] = useState(()=>typeof window!=="undefined" && window.innerWidth>px);
+  useEffect(()=>{ const f=()=>setW(window.innerWidth>px); window.addEventListener("resize",f); return ()=>window.removeEventListener("resize",f); },[px]);
+  return w;
+}
+const chatDay = (iso) => {
+  const d = new Date(iso); const t = new Date(); const y = new Date(); y.setDate(t.getDate()-1);
+  if(d.toDateString()===t.toDateString()) return "Σήμερα";
+  if(d.toDateString()===y.toDateString()) return "Χθες";
+  return d.toLocaleDateString("el-GR",{weekday:"long",day:"numeric",month:"long"});
+};
+const chatTime = (iso) => new Date(iso).toLocaleTimeString("el-GR",{hour:"2-digit",minute:"2-digit"});
+
+function StaffChat({ user }){
+  const wide = useWide();
+  const [list,setList] = useState(STAFF_CHAT.list);
+  useEffect(()=>STAFF_CHAT.subscribe(()=>setList([...STAFF_CHAT.list])),[]);
+  const [people,setPeople] = useState([]);
+  useEffect(()=>{
+    let alive = true;
+    if(DEMO || !sb){ setPeople(DEMO_USERS.filter(u=>u.id!==user.id).map(u=>({ id:u.id, name:u.name, role:u.role, tmima_id:u.tmima_id }))); return; }
+    sb.rpc("staff_directory").then(({ data, error })=>{ if(!alive) return; if(error){ console.error(error); return; } setPeople((data||[]).filter(p=>p.id!==user.id)); });
+    return ()=>{ alive=false; };
+  },[user.id]);
+  const [open,setOpen] = useState(null);
+  const [text,setText] = useState("");
+  const [editing,setEditing] = useState(null);
+  const [search,setSearch] = useState("");
+  const endRef = useRef(null);
+  const active = open || (wide ? "all" : null);
+
+  const msgsOf = (key) => list.filter(m=>STAFF_CHAT.convKey(m)===key);
+  const convs = [
+    { key:"all", name:"Όλο το προσωπικό", sub:"Ομαδική συνομιλία", group:true },
+    ...people.map(p=>({ key:p.id, name:p.name, sub: p.role==="teacher" ? (tmName(p.tmima_id) ? "Δασκάλα · "+tmName(p.tmima_id) : "Δασκάλα") : STAFF_ROLE_LABEL[p.role]||"" })),
+  ].map(c=>{ const ms = msgsOf(c.key); const last = ms[ms.length-1]; return { ...c, last, unread: ms.filter(m=>STAFF_CHAT.isUnread(m)).length }; });
+  const sorted = [convs[0], ...convs.slice(1).sort((a,b)=>{
+    const ta = a.last ? a.last.created_at : "", tb = b.last ? b.last.created_at : "";
+    if(ta!==tb) return tb.localeCompare(ta);
+    return a.name.localeCompare(b.name,"el");
+  })].filter(c=>!search.trim() || c.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const cur = convs.find(c=>c.key===active);
+  const msgs = active ? msgsOf(active) : [];
+
+  useEffect(()=>{ if(active) STAFF_CHAT.markRead(active); },[active, msgs.length]);
+  useEffect(()=>{ if(endRef.current) endRef.current.scrollIntoView({ block:"end" }); },[active, msgs.length]);
+
+  const send = async ()=>{
+    const t = text.trim(); if(!t || !active) return;
+    setText("");
+    const ok = await STAFF_CHAT.send(active==="all"?null:active, t, user.name);
+    if(!ok) setText(t);
+  };
+  const onKey = (e)=>{ if(e.key==="Enter" && !e.shiftKey && !isTouchDevice()){ e.preventDefault(); send(); } };
+
+  const listPane = (
+    <div className="sc-list">
+      <div style={{padding:"12px 12px 8px"}}>
+        <input className="finput" placeholder="🔍 Αναζήτηση συναδέλφου…" value={search} onChange={e=>setSearch(e.target.value)}/>
+      </div>
+      {sorted.map(c=>(
+        <button key={c.key} className={"sc-conv"+(c.key===active?" on":"")} onClick={()=>setOpen(c.key)}>
+          <div className="av" style={{background:c.group?"var(--green)":mkColor(c.name),width:40,height:40,fontSize:c.group?18:15,borderRadius:12,flexShrink:0}}>{c.group?"👥":(c.name||"?").charAt(0)}</div>
+          <div style={{flex:1,minWidth:0,textAlign:"left"}}>
+            <div style={{display:"flex",alignItems:"center",gap:6}}>
+              <span style={{fontWeight:700,fontSize:13.5,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{c.name}</span>
+              {c.last && <span style={{marginLeft:"auto",fontSize:10.5,color:"var(--text3)",flexShrink:0}}>{chatDay(c.last.created_at)==="Σήμερα"?chatTime(c.last.created_at):chatDay(c.last.created_at).split(" ")[0]}</span>}
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:6}}>
+              <span style={{fontSize:12,color:"var(--text3)",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",flex:1}}>
+                {c.last ? `${c.last.from_user===user.id?"Εσείς: ":(c.group?c.last.from_name.split(" ")[0]+": ":"")}${c.last.text}` : c.sub}
+              </span>
+              {c.unread>0 && <span className="sc-unread">{c.unread}</span>}
+            </div>
+          </div>
+        </button>
+      ))}
+      {people.length===0 && <div style={{fontSize:12,color:"var(--text3)",padding:"10px 16px"}}>Φόρτωση συναδέλφων…</div>}
+    </div>
+  );
+
+  let lastDay = "";
+  const convPane = cur && (
+    <div className="sc-pane">
+      <div className="sc-head">
+        {!wide && <button className="sc-back" onClick={()=>setOpen(null)} aria-label="Πίσω">‹</button>}
+        <div className="av" style={{background:cur.group?"var(--green)":mkColor(cur.name),width:36,height:36,fontSize:cur.group?16:14,borderRadius:11}}>{cur.group?"👥":cur.name.charAt(0)}</div>
+        <div style={{minWidth:0}}>
+          <div style={{fontWeight:700,fontSize:14}}>{cur.name}</div>
+          <div style={{fontSize:11.5,color:"var(--text3)"}}>{cur.group?"Το βλέπουν η Διοίκηση, η Γραμματεία και όλες οι δασκάλες":cur.sub}</div>
+        </div>
+      </div>
+      <div className="sc-body">
+        {msgs.length===0 && (
+          <div style={{textAlign:"center",color:"var(--text3)",padding:"40px 16px"}}>
+            <div style={{fontSize:34,marginBottom:8}}>💬</div>
+            <div style={{fontSize:13}}>{cur.group?"Γράψτε το πρώτο μήνυμα προς όλο το προσωπικό":"Ξεκινήστε τη συνομιλία με "+cur.name}</div>
+          </div>
+        )}
+        {msgs.map(m=>{
+          const mine = m.from_user===user.id;
+          const day = chatDay(m.created_at); const showDay = day!==lastDay; lastDay = day;
+          const seen = mine && m.to_user && (m.read_by||[]).includes(m.to_user);
+          return (
+            <Fragment key={m.id}>
+              {showDay && <div className="sc-day"><span>{day}</span></div>}
+              <div className={"sc-row"+(mine?" mine":"")}>
+                <div className={"sc-msg"+(mine?" mine":"")+(m._pending?" pending":"")}>
+                  {!mine && cur.group && <div className="sc-from" style={{color:mkColor(m.from_name)}}>{m.from_name}</div>}
+                  <div className="sc-text">{m.text}</div>
+                  <div className="sc-meta">
+                    {m.edited_at && <span>επεξεργάστηκε ·</span>}
+                    <span>{m._pending?"αποστολή…":chatTime(m.created_at)}</span>
+                    {seen && <span title="Διαβάστηκε" style={{color:"var(--blue)"}}>✓✓</span>}
+                    {mine && !m._pending && typeof m.id==="number" && <button className="sc-edit" onClick={()=>setEditing(m)} title="Διόρθωση">✏️</button>}
+                  </div>
+                </div>
+              </div>
+            </Fragment>
+          );
+        })}
+        <div ref={endRef}/>
+      </div>
+      <div className="sc-compose">
+        <div style={{flex:1,minWidth:0}}><EmojiTextarea rows={2} value={text} onChange={setText} onKeyDown={onKey} placeholder={cur.group?"Μήνυμα προς όλο το προσωπικό…":"Μήνυμα προς "+cur.name+"…"}/></div>
+        <button className="btn btn-primary sc-send" disabled={!text.trim()} onClick={send} aria-label="Αποστολή">📤</button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="page-in">
+      <div className="card sc-shell">
+        {(wide || !active) && listPane}
+        {(wide || active) && convPane}
+      </div>
+      {editing && <EditMessageModal initial={editing.text} onSave={t=>STAFF_CHAT.edit(editing.id, t)} onClose={()=>setEditing(null)}/>}
+    </div>
+  );
+}
+
 function ParentPortal({user, kids}) {
   const myIds = ((user.child_ids&&user.child_ids.length)?user.child_ids:[user.child_id]).map(Number);
   const myKids = kids.filter(c=>myIds.includes(Number(c.id)));
@@ -4329,6 +4655,7 @@ function ParentPortal({user, kids}) {
   const child = myKids.find(c=>c.id===selChild) || myKids[0];
   const [tab,setTab] = useState("deltion");
   const [msg,setMsg] = useState(""), [sent,setSent] = useState([]);
+  const [editMsg,setEditMsg] = useState(null);
   // Η συνομιλία του γονέα: τα δικά του μηνύματα και οι απαντήσεις του προσωπικού (αποθηκεύονται στη βάση)
   const [ptm,setPtm] = useState(PT_MESSAGES.list);
   useEffect(()=>PT_MESSAGES.subscribe(()=>setPtm([...PT_MESSAGES.list])),[]);
@@ -4670,14 +4997,28 @@ function ParentPortal({user, kids}) {
             <div className="card" style={{marginBottom:12}}>
               <div style={{fontFamily:"Playfair Display,serif",fontWeight:600,fontSize:14,marginBottom:12}}>Τα μηνύματά μου</div>
               {conv.length===0?<div style={{textAlign:"center",color:"var(--text3)",fontSize:13,padding:"20px 0"}}>Δεν υπάρχουν μηνύματα ακόμα</div>:
-                conv.map((m,i)=>{ const mine=m.from_role==="parent"; return <div key={m.id||i} style={{background:mine?"var(--green3)":"var(--beige2)",borderRadius:12,padding:"10px 13px",marginBottom:8,marginLeft:mine?24:0,marginRight:mine?0:24}}><div style={{fontSize:11,fontWeight:700,color:mine?"var(--green)":"var(--text2)",marginBottom:3}}>{mine?"Εσείς":m.from_name}</div><div style={{fontWeight:500,fontSize:13}}>{m.text}</div><div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>{m.date} {m.time}</div></div>; })
+                conv.map((m,i)=>{
+                  const mine=m.from_role==="parent";
+                  const canEdit = mine && typeof m.id==="number" && m.from_user && m.from_user===user.id;
+                  return (
+                    <div key={m.id||i} style={{background:mine?"var(--green3)":"var(--beige2)",borderRadius:12,padding:"10px 13px",marginBottom:8,marginLeft:mine?24:0,marginRight:mine?0:24}}>
+                      <div style={{fontSize:11,fontWeight:700,color:mine?"var(--green)":"var(--text2)",marginBottom:3}}>{mine?"Εσείς":m.from_name}</div>
+                      <div style={{fontWeight:500,fontSize:13,whiteSpace:"pre-wrap"}}>{m.text}</div>
+                      <div style={{display:"flex",alignItems:"center",gap:8,fontSize:11,color:"var(--text3)",marginTop:3}}>
+                        <span>{m.date} {m.time}{m.edited_at?" · επεξεργάστηκε":""}</span>
+                        {canEdit && <button className="msg-edit-link" onClick={()=>setEditMsg(m)}>✏️ Διόρθωση</button>}
+                      </div>
+                    </div>
+                  );
+                })
               }
             </div>
             <div style={{background:"var(--beige2)",borderRadius:12,padding:16}}>
               <div style={{fontWeight:600,fontSize:13,marginBottom:10}}>✍️ Νέο μήνυμα</div>
-              <textarea style={{width:"100%",padding:11,border:"1.5px solid var(--beige3)",borderRadius:10,fontFamily:"DM Sans,sans-serif",fontSize:13,outline:"none",resize:"vertical",minHeight:75,background:"var(--white)"}} placeholder="Γράψτε μήνυμα προς τη δασκάλα ή γραμματεία..." value={msg} onChange={e=>setMsg(e.target.value)}/>
+              <EmojiTextarea rows={3} placeholder="Γράψτε μήνυμα προς τη δασκάλα ή γραμματεία..." value={msg} onChange={setMsg}/>
               <button className="btn btn-primary" style={{marginTop:10}} onClick={sendMsg}>📤 Αποστολή</button>
             </div>
+            {editMsg && <EditMessageModal initial={editMsg.text} onSave={t=>PT_MESSAGES.edit([editMsg.id], t)} onClose={()=>setEditMsg(null)}/>}
           </div>
         )}
       </div>
@@ -5767,7 +6108,7 @@ export default function App() {
     clearTimeout(flushTimer.current); clearTimeout(reloadTimer.current);
     dirty.current = false; flushing.current = false;
     kidsRef.current = []; snapRef.current = new Map(); setKidsState([]);
-    PT_MESSAGES.setAll([]); setUsers([]); setUser(null); setPage("dashboard"); setSyncState("idle");
+    PT_MESSAGES.setAll([]); STAFF_CHAT.setAll([], null); setUsers([]); setUser(null); setPage("dashboard"); setSyncState("idle");
   };
 
   // Εκκίνηση: αν υπάρχει ήδη συνδεδεμένη συνεδρία, μπαίνουμε κατευθείαν
@@ -5788,6 +6129,8 @@ export default function App() {
     const ch = sb.channel("oneiro-live")
       .on("postgres_changes",{ event:"INSERT", schema:"public", table:"pt_messages" }, pl=>PT_MESSAGES.receive(pl.new, uidRef.current))
       .on("postgres_changes",{ event:"UPDATE", schema:"public", table:"pt_messages" }, pl=>PT_MESSAGES.receiveUpdate(pl.new))
+      .on("postgres_changes",{ event:"INSERT", schema:"public", table:"staff_messages" }, pl=>STAFF_CHAT.receive(pl.new))
+      .on("postgres_changes",{ event:"UPDATE", schema:"public", table:"staff_messages" }, pl=>STAFF_CHAT.receiveUpdate(pl.new))
       .on("postgres_changes",{ event:"*", schema:"public", table:"kids" }, scheduleReload)
       .on("postgres_changes",{ event:"*", schema:"public", table:"daily_reports" }, scheduleReload)
       .on("postgres_changes",{ event:"*", schema:"public", table:"tmimata" }, ()=>{ sbLoadTmimata().then(()=>setTmVer(v=>v+1)).catch(()=>{}); })
@@ -5805,6 +6148,7 @@ export default function App() {
   },[syncState]);
 
   const [pushNotifs, setPushNotifs] = useState([]);
+  const [staffUnread, setStaffUnread] = useState(0);
   const [showNotifPanel, setShowNotifPanel] = useState(false);
   const [showPw, setShowPw] = useState(false);
   const [ptMsgsForPanel, setPtMsgsForPanel] = useState(PT_MESSAGES.list);
@@ -5845,6 +6189,14 @@ export default function App() {
       });
     }
     if(!(user.role==="admin"||user.role==="secretary"||user.role==="teacher")) return;
+    STAFF_CHAT.load(user.id);
+    const unsubChat = STAFF_CHAT.subscribe((evt)=>{
+      setStaffUnread(STAFF_CHAT.unreadCount());
+      if(!evt || evt.type!=="new" || !evt.msg) return;
+      const m = evt.msg;
+      addPush("💬","#E6F4FA", m.to_user ? `Μήνυμα από ${m.from_name}` : `${m.from_name} · Όλο το προσωπικό`, (m.text||"").slice(0,60)+((m.text||"").length>60?"...":""));
+      playNotifSound();
+    });
     let initial = true;
     const unsub = PT_MESSAGES.subscribe((evt)=>{
       if(initial) return;
@@ -5859,7 +6211,7 @@ export default function App() {
       }
     });
     initial = false;
-    return unsub;
+    return ()=>{ unsub(); unsubChat(); };
   },[user]);
 
   const logout = async () => {
@@ -5926,6 +6278,7 @@ export default function App() {
     { key:"gallery",      ico:"image",  label:"Gallery",             roles:["admin","secretary","teacher"] },
     { key:"anakoinoseis", ico:"megaphone",  label:"Ανακοινώσεις",    roles:["admin","secretary","teacher"] },
     { key:"epikoinonia",  ico:"message",   label:"Επικοινωνία",         roles:["admin","secretary","teacher"] },
+    { key:"synomilia",    ico:"users",     label:"Συνομιλία προσωπικού", roles:["admin","secretary","teacher"], badge: staffUnread||null },
     { key:"calendar",     ico:"calendar",  label:"Ημερολόγιο",          roles:["admin","secretary","teacher"] },
     { key:"dromologia",   ico:"bus",  label:"Δρομολόγια",          roles:["admin","secretary"] },
     { key:"oikonomika",   ico:"euro",   label:"Οικονομικά",          roles:["admin","secretary"] },
@@ -5938,7 +6291,7 @@ export default function App() {
 
   const TITLES = {
     dashboard:"Αρχική", mitroo:"Μητρώο", parousies:"Παρουσίες",
-    deltion:"Ημερήσιο Δελτίο", gallery:"Gallery Φωτογραφιών", epikoinonia:"Επικοινωνία",
+    deltion:"Ημερήσιο Δελτίο", gallery:"Gallery Φωτογραφιών", epikoinonia:"Επικοινωνία", synomilia:"Συνομιλία προσωπικού",
     calendar:"Ημερολόγιο", dromologia:"Δρομολόγια",
     istoriko:"Ιστορικό", anakoinoseis:"Ανακοινώσεις", menu:"Μενού φαγητού",
     oikonomika:"Οικονομικά", programma:"Πρόγραμμα", anafores:"Αναφορές",
@@ -5949,7 +6302,7 @@ export default function App() {
     dashboard:"Καλημέρα — "+todayGR, mitroo:`${kids.length} εγγεγραμμένα παιδιά — αλφαβητική σειρά`,
     parousies:"Παρουσίες "+new Date().toLocaleDateString("el-GR"),
     deltion:"Ενημέρωση γονέων σήμερα", gallery:"Φωτογραφίες & βίντεο",
-    epikoinonia:"Μηνύματα προς γονείς", calendar:"Εκδηλώσεις & ημερολόγιο",
+    epikoinonia:"Μηνύματα προς γονείς", synomilia:"Μηνύματα μεταξύ Διοίκησης, Γραμματείας και δασκάλων", calendar:"Εκδηλώσεις & ημερολόγιο",
     academy:"Εκπαιδευτικό υλικό", dromologia:"Διαχείριση δρομολογίων",
     oikonomika:"Δίδακτρα & πληρωμές", programma:"Εβδομαδιαίο πρόγραμμα",
     istoriko:"Απουσίες & ημερήσια δελτία ανά μήνα", anakoinoseis:"Ενημερώσεις προς όλους", menu:"Εβδομαδιαίο μενού",
@@ -6078,6 +6431,7 @@ export default function App() {
             {page==="anakoinoseis" && <Anakoinoseis user={user}/>}
             {page==="menu"        && <Menou       user={user}/>}
             {page==="epikoinonia" && <Epikoinonia user={user} kids={kids}/>}
+            {page==="synomilia"   && <StaffChat user={user}/>}
             {page==="calendar"    && <Calendar    user={user}/>}
             {page==="dromologia"  && <Dromologia/>}
             {page==="oikonomika"  && <Oikonomika  user={user} kids={kids} setKids={setKids}/>}
