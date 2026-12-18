@@ -288,6 +288,7 @@ const PT_MESSAGES = {
         alert("⚠️ Το μήνυμα ΔΕΝ στάλθηκε: "+error.message);
       } else {
         this.list = this.list.map(x=>x.id===tmp.id?data:x); this.notify({ type:"change" });
+        notifyPush([data.id]);
       }
     });
   },
@@ -315,6 +316,7 @@ const PT_MESSAGES = {
       if(r.error){ this.notify({ type:"reset" }); alert("⚠️ Τα μηνύματα ΔΕΝ στάλθηκαν: "+r.error.message); return false; }
       this.list = [...r.data, ...this.list];
       this.notify({ type:"change" });
+      notifyPush(r.data.map(x=>x.id));
       return true;
     });
   },
@@ -352,9 +354,28 @@ const PROTOCOLS = [
   { id:5, title:"Πρωτόκολλο Χορήγησης Φαρμάκων", short:"Προϋποθέσεις και καταγραφή χορήγησης φαρμακευτικής αγωγής.", signed:false, date:null },
 ];
 
+// Ένα κοινό AudioContext. Στο iPhone ο ήχος επιτρέπεται μόνο αφού ο χρήστης αγγίξει την οθόνη μία φορά,
+// οπότε το «ξεκλειδώνουμε» στο πρώτο άγγιγμα και μετά παίζει και για μηνύματα που έρχονται μόνα τους.
+let AUDIO_CTX = null;
+function getAudioCtx(){
+  try{
+    if(!AUDIO_CTX){ const C = window.AudioContext||window.webkitAudioContext; if(!C) return null; AUDIO_CTX = new C(); }
+    if(AUDIO_CTX.state==="suspended") AUDIO_CTX.resume().catch(()=>{});
+    return AUDIO_CTX;
+  }catch{ return null; }
+}
+if(typeof window!=="undefined"){
+  const evs = ["pointerdown","touchend","keydown"];
+  const unlock = () => {
+    const c = getAudioCtx(); if(!c) return;
+    try{ const b=c.createBuffer(1,1,22050); const src=c.createBufferSource(); src.buffer=b; src.connect(c.destination); src.start(0); }catch{}
+    if(c.state==="running") evs.forEach(e=>window.removeEventListener(e,unlock,true));
+  };
+  evs.forEach(e=>window.addEventListener(e,unlock,true));
+}
 function playNotifSound(){
   try {
-    const ctx = new (window.AudioContext||window.webkitAudioContext)();
+    const ctx = getAudioCtx(); if(!ctx) return;
     const now = ctx.currentTime;
     // Two-tone pleasant chime
     [ [880, 0], [1318.5, 0.12] ].forEach(([freq,delay])=>{
@@ -368,7 +389,7 @@ function playNotifSound(){
       osc.connect(gain); gain.connect(ctx.destination);
       osc.start(now+delay); osc.stop(now+delay+0.4);
     });
-    setTimeout(()=>{ try{ctx.close();}catch(e){} }, 800);
+    try{ if(navigator.vibrate) navigator.vibrate([120,60,120]); }catch{}
   } catch(e){}
 }
 
@@ -765,6 +786,19 @@ tbody tr:hover td { background:var(--beige); }
 }
 .media-thumb:hover .no-dl-hover { background:rgba(0,0,0,.5); opacity:1; }
 
+/* ── ΑΠΟΘΗΚΕΥΣΗ ΦΩΤΟΓΡΑΦΙΩΝ / ΕΙΔΟΠΟΙΗΣΕΙΣ ── */
+.save-media-btn { display:inline-flex; align-items:center; gap:6px; border:1.5px solid var(--green); background:#fff; color:var(--green);
+  border-radius:999px; padding:8px 16px; font-size:13px; font-weight:600; font-family:inherit; cursor:pointer; transition:all .15s; }
+.save-media-btn:hover:not(:disabled) { background:var(--green); color:#fff; }
+.save-media-btn:disabled { opacity:.6; cursor:default; }
+.save-media-btn.dark { background:#fff; border-color:#fff; color:var(--green); padding:11px 22px; font-size:14px; box-shadow:0 4px 18px rgba(0,0,0,.35); }
+.push-banner { display:flex; gap:12px; align-items:flex-start; background:linear-gradient(135deg,#FFF9E0,#FFFFFF); border:1.5px solid #F5B800;
+  border-radius:14px; padding:13px 14px; margin:0 0 16px; box-shadow:var(--shadow); }
+.push-banner .pb-ico { width:38px; height:38px; border-radius:12px; background:var(--green); color:#fff; display:flex; align-items:center; justify-content:center; font-size:18px; flex-shrink:0; }
+.push-banner .pb-t { font-weight:700; font-size:14px; color:var(--green); margin-bottom:3px; }
+.push-banner .pb-b { font-size:12.5px; color:var(--text2); line-height:1.6; }
+.push-banner .pb-x { background:none; border:none; color:var(--text3); font-size:15px; cursor:pointer; padding:2px 4px; flex-shrink:0; }
+
 /* ── GALLERY ── */
 .gallery-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:14px; }
 .gallery-item { border-radius:var(--radius); overflow:hidden; background:var(--beige2); aspect-ratio:4/3; position:relative; cursor:pointer; box-shadow:var(--shadow); transition:all .2s; }
@@ -1127,6 +1161,163 @@ async function uploadMedia(folder, file){
 }
 const removeMediaFile = async (path) => { if(sb && path) { try{ await sb.storage.from("media").remove([path]); }catch{} } };
 
+// ─── ΑΠΟΘΗΚΕΥΣΗ ΦΩΤΟΓΡΑΦΙΩΝ/ΒΙΝΤΕΟ ΣΤΟ ΚΙΝΗΤΟ (μόνο για γονείς, στο ημερήσιο δελτίο) ─────────
+const isTouchDevice = () => { try{ return window.matchMedia("(pointer:coarse)").matches; }catch{ return false; } };
+const FILE_CACHE = new Map();   // path → Promise<File>
+function mediaFile(m, url, i){
+  const key = m.path || url;
+  if(!FILE_CACHE.has(key)){
+    const p = fetch(url).then(r=>{ if(!r.ok) throw new Error("HTTP "+r.status); return r.blob(); }).then(b=>{
+      const raw = ((m.path||m.name||"").split(".").pop()||"").toLowerCase();
+      const ext = /^[a-z0-9]{2,5}$/.test(raw) ? raw : (m.type==="video"?"mp4":"jpg");
+      const type = b.type || (m.type==="video" ? (ext==="mov"?"video/quicktime":"video/mp4") : "image/jpeg");
+      const id = m.path ? m.path.split("/").pop().split(".")[0].slice(-6) : String((i||0)+1);
+      return new File([b], `Oneirochora_${TODAY}_${id}.${ext}`, { type });
+    });
+    p.catch(()=>FILE_CACHE.delete(key));
+    FILE_CACHE.set(key, p);
+  }
+  return FILE_CACHE.get(key);
+}
+// Κινητό: ανοίγει το μενού «Αποθήκευση εικόνας / βίντεο». Υπολογιστής: κατεβάζει τα αρχεία.
+async function saveFilesToDevice(files){
+  if(isTouchDevice() && navigator.share && navigator.canShare){
+    try{ if(navigator.canShare({ files })){ await navigator.share({ files }); return "ok"; } }
+    catch(e){ if(e && e.name==="AbortError") return "cancel"; }
+  }
+  for(const f of files){
+    const u = URL.createObjectURL(f);
+    const a = document.createElement("a"); a.href=u; a.download=f.name; a.rel="noopener";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(u), 60000);
+    await new Promise(r=>setTimeout(r,350));
+  }
+  return "ok";
+}
+function SaveMediaButton({ items, urls, dark }){
+  const touch = isTouchDevice();
+  const list = items||[];
+  const srcs = list.map(m=>(m.path && urls[m.path]) || m.url || "");
+  const key = srcs.join("|");
+  const ready = srcs.length>0 && srcs.every(Boolean);
+  const [st,setSt] = useState("idle");          // idle | prep | ready | done | err
+  const filesRef = useRef(null);
+  const prepare = async ()=>{
+    setSt("prep");
+    try{ filesRef.current = await Promise.all(list.map((m,i)=>mediaFile(m, srcs[i], i))); setSt("ready"); return filesRef.current; }
+    catch(e){ console.error(e); filesRef.current=null; setSt("err"); return null; }
+  };
+  useEffect(()=>{
+    filesRef.current=null; setSt("idle");
+    if(ready && touch && list.length===1) prepare();     // μία φωτογραφία: ετοιμάζεται αμέσως, ώστε να αρκεί ένα πάτημα
+  },[key]);
+  const click = async ()=>{
+    if(st==="prep" || !ready) return;
+    let files = filesRef.current;
+    if(!files){
+      if(touch){ await prepare(); return; }           // στο κινητό χρειάζεται δεύτερο πάτημα για να ανοίξει το μενού αποθήκευσης
+      files = await prepare(); if(!files) return;
+    }
+    const r = await saveFilesToDevice(files);
+    if(r!=="cancel") setSt("done");
+  };
+  const n = list.length;
+  const label = !ready ? "⏳ Φόρτωση…"
+    : st==="prep" ? "⏳ Προετοιμασία…"
+    : st==="err" ? "⚠️ Δεν ετοιμάστηκε — δοκιμάστε ξανά"
+    : st==="done" ? "✓ Έτοιμο — ξανά αποθήκευση"
+    : st==="ready" && touch && n>1 ? `✅ Πατήστε για αποθήκευση (${n})`
+    : n>1 ? `⬇️ Αποθήκευση όλων (${n})`
+    : touch ? "⬇️ Αποθήκευση στο κινητό" : "⬇️ Λήψη";
+  return (
+    <button type="button" className={"save-media-btn"+(dark?" dark":"")} onClick={click} disabled={!ready||st==="prep"}>{label}</button>
+  );
+}
+
+// ─── ΕΙΔΟΠΟΙΗΣΕΙΣ ΣΤΟ ΚΙΝΗΤΟ (Web Push) ─────────────────────────────────────────
+const isIOS = () => { try{ return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform==="MacIntel" && navigator.maxTouchPoints>1); }catch{ return false; } };
+const isStandalone = () => { try{ return window.matchMedia("(display-mode: standalone)").matches || navigator.standalone===true; }catch{ return false; } };
+const pushSupported = () => { try{ return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window; }catch{ return false; } };
+function pushState(){
+  if(DEMO || !sb) return "off";
+  if(!pushSupported()) return (isIOS() && !isStandalone()) ? "ios-install" : "unsupported";
+  return Notification.permission;     // default | granted | denied
+}
+let PUSH_KEY = null;
+async function getPushKey(){
+  if(PUSH_KEY) return PUSH_KEY;
+  const { data, error } = await sb.functions.invoke("send-push", { body:{ action:"key" } });
+  if(error || !data || !data.publicKey) throw (error || new Error("Δεν βρέθηκε κλειδί ειδοποιήσεων"));
+  PUSH_KEY = data.publicKey; return PUSH_KEY;
+}
+const keyBytes = (k) => { const b=k.replace(/-/g,"+").replace(/_/g,"/"); const raw=atob(b+"===".slice((b.length+3)%4)); return Uint8Array.from(raw, c=>c.charCodeAt(0)); };
+async function subscribePush(){
+  const reg = await navigator.serviceWorker.register("/sw.js");
+  await navigator.serviceWorker.ready;
+  const want = keyBytes(await getPushKey());
+  let sub = await reg.pushManager.getSubscription();
+  if(sub && sub.options && sub.options.applicationServerKey){
+    const cur = new Uint8Array(sub.options.applicationServerKey);
+    if(cur.length!==want.length || cur.some((v,i)=>v!==want[i])){ try{ await sub.unsubscribe(); }catch{} sub=null; }
+  }
+  if(!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:want });
+  const j = sub.toJSON();
+  const { error } = await sb.rpc("save_push_sub", { p_endpoint:j.endpoint, p_p256dh:j.keys.p256dh, p_auth:j.keys.auth, p_ua:navigator.userAgent });
+  if(error) throw error;
+}
+async function enablePush(){
+  const p = await Notification.requestPermission();     // πρώτο βήμα, μέσα στο πάτημα του κουμπιού (απαραίτητο στο iPhone)
+  if(p!=="granted") return p;
+  await subscribePush();
+  return "granted";
+}
+async function syncPushIfGranted(){ try{ if(pushState()==="granted") await subscribePush(); }catch(e){ console.warn("push sync", e); } }
+async function dropPushOnLogout(){
+  try{
+    if(!sb || !pushSupported()) return;
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg && await reg.pushManager.getSubscription();
+    if(sub) await sb.rpc("delete_push_sub", { p_endpoint:sub.endpoint });
+  }catch{}
+}
+function notifyPush(ids){
+  if(!sb || !ids || !ids.length) return;
+  sb.functions.invoke("send-push", { body:{ action:"send", ids } })
+    .then(({ error })=>{ if(error) console.warn("push", error); }).catch(()=>{});
+}
+function PushBanner(){
+  const [st,setSt] = useState(()=>pushState());
+  const [busy,setBusy] = useState(false);
+  const [hidden,setHidden] = useState(()=>{ try{ return Number(localStorage.getItem("oneiro_push_hide")||0) > Date.now(); }catch{ return false; } });
+  if(hidden || st==="granted" || st==="off" || st==="unsupported") return null;
+  const hide = ()=>{ try{ localStorage.setItem("oneiro_push_hide", String(Date.now()+3*864e5)); }catch{} setHidden(true); };
+  const on = async ()=>{
+    setBusy(true);
+    try{ const r = await enablePush(); setSt(r); if(r==="granted") playNotifSound(); }
+    catch(e){ alert("Δεν ενεργοποιήθηκαν οι ειδοποιήσεις: "+((e&&e.message)||e)); }
+    finally{ setBusy(false); }
+  };
+  return (
+    <div className="push-banner">
+      <div className="pb-ico">🔔</div>
+      <div style={{flex:1,minWidth:0}}>
+        {st==="ios-install" ? (<>
+          <div className="pb-t">Ειδοποιήσεις με ήχο στο iPhone</div>
+          <div className="pb-b">1. Πατήστε το κουμπί <b>Κοινοποίηση</b> <span style={{whiteSpace:"nowrap"}}>(□↑)</span> κάτω στο Safari.<br/>2. Επιλέξτε <b>«Προσθήκη στην οθόνη Αφετηρίας»</b>.<br/>3. Ανοίξτε την Ονειροχώρα από το νέο εικονίδιο και πατήστε <b>«Ενεργοποίηση»</b>.</div>
+        </>) : st==="denied" ? (<>
+          <div className="pb-t">Οι ειδοποιήσεις είναι κλειστές</div>
+          <div className="pb-b">Ανοίξτε τις <b>Ρυθμίσεις</b> του κινητού → <b>Ειδοποιήσεις</b> → <b>Ονειροχώρα</b> και επιλέξτε «Να επιτρέπονται».</div>
+        </>) : (<>
+          <div className="pb-t">Ειδοποιήσεις με ήχο στο κινητό</div>
+          <div className="pb-b">Ενεργοποιήστε τις για να ακούτε κάθε νέο μήνυμα, ακόμα κι όταν η εφαρμογή είναι κλειστή.</div>
+          <button className="btn btn-primary btn-sm" style={{marginTop:8}} disabled={busy} onClick={on}>{busy?"⏳ Ενεργοποίηση…":"🔔 Ενεργοποίηση"}</button>
+        </>)}
+      </div>
+      <button className="pb-x" onClick={hide} title="Κλείσιμο">✕</button>
+    </div>
+  );
+}
+
 // Μικρογραφία αρχείου — μόνο προβολή (χωρίς λήψη/δεξί κλικ)
 function SecureMedia({ m, url, onOpen, onRemove, label="🔒 Μόνο ιδ. προβολή" }){
   const src = url || m.url;
@@ -1144,14 +1335,15 @@ function SecureMedia({ m, url, onOpen, onRemove, label="🔒 Μόνο ιδ. πρ
   );
 }
 // Μεγάλη προβολή (μόνο εικόνα/βίντεο, χωρίς λήψη)
-function Lightbox({ items, index, urls, onClose, onIndex }){
-  const m = items[index]; if(!m) return null;
-  const src = (m.path && urls[m.path]) || m.url;
-  const stop = e=>e.preventDefault();
+function Lightbox({ items, index, urls, onClose, onIndex, allowDownload }){
+  const m = items[index];
   useEffect(()=>{
     const k = e=>{ if(e.key==="Escape") onClose(); if(e.key==="ArrowRight"&&index<items.length-1) onIndex(index+1); if(e.key==="ArrowLeft"&&index>0) onIndex(index-1); };
     window.addEventListener("keydown",k); return ()=>window.removeEventListener("keydown",k);
   },[index,items.length]);
+  if(!m) return null;
+  const src = (m.path && urls[m.path]) || m.url;
+  const stop = allowDownload ? (()=>{}) : (e=>e.preventDefault());
   return (
     <div className="modal-bg" style={{zIndex:400,background:"rgba(0,0,0,.88)"}} onClick={e=>e.target===e.currentTarget&&onClose()}>
       <button className="modal-close" style={{position:"fixed",top:14,right:14,background:"#fff",zIndex:2}} onClick={onClose}>✕</button>
@@ -1159,10 +1351,11 @@ function Lightbox({ items, index, urls, onClose, onIndex }){
       {index<items.length-1 && <button className="btn btn-ghost" style={{position:"fixed",right:10,top:"50%",background:"#fff",zIndex:2}} onClick={()=>onIndex(index+1)}>›</button>}
       <div style={{maxWidth:"94vw",maxHeight:"88vh",position:"relative",display:"flex",flexDirection:"column",alignItems:"center",gap:8}} onContextMenu={stop}>
         {!src ? <div style={{color:"#fff"}}>Φόρτωση…</div>
-          : m.type==="video" ? <video src={src} controls controlsList="nodownload noplaybackrate" disablePictureInPicture onContextMenu={stop} style={{maxWidth:"94vw",maxHeight:"80vh",borderRadius:10}}/>
-          : <img src={src} alt="" draggable="false" onContextMenu={stop} onDragStart={stop} style={{maxWidth:"94vw",maxHeight:"80vh",borderRadius:10,userSelect:"none",WebkitUserSelect:"none"}}/>}
+          : m.type==="video" ? <video src={src} controls playsInline controlsList={allowDownload?"noplaybackrate":"nodownload noplaybackrate"} disablePictureInPicture onContextMenu={stop} style={{maxWidth:"94vw",maxHeight:allowDownload?"72vh":"80vh",borderRadius:10}}/>
+          : <img src={src} alt="" draggable="false" onContextMenu={stop} onDragStart={stop} style={{maxWidth:"94vw",maxHeight:allowDownload?"72vh":"80vh",borderRadius:10,userSelect:"none",WebkitUserSelect:"none"}}/>}
         {m.caption && <div style={{color:"#fff",fontSize:14,textAlign:"center"}}>{m.caption}</div>}
-        <div style={{color:"#fff",fontSize:11,opacity:.8}}>🔒 Μόνο ιδιωτική προβολή — απαγορεύεται η λήψη και η κοινοποίηση</div>
+        {allowDownload && <SaveMediaButton items={[m]} urls={urls} dark/>}
+        <div style={{color:"#fff",fontSize:11,opacity:.8,textAlign:"center"}}>{allowDownload ? "🔒 Για προσωπική χρήση — απαγορεύεται η δημοσίευση και η κοινοποίηση" : "🔒 Μόνο ιδιωτική προβολή — απαγορεύεται η λήψη και η κοινοποίηση"}</div>
       </div>
     </div>
   );
@@ -3538,18 +3731,22 @@ function ReportView({rep}) {
   );
 }
 // Φωτογραφίες ενός δελτίου — μόνο προβολή
-function ReportMedia({media, label}) {
+function ReportMedia({media, label, allowDownload}) {
   const list = media||[];
   const urls = useSignedUrls(list.map(m=>m.path));
   const [lb,setLb] = useState(-1);
   if(!list.length) return null;
   return (
     <div>
-      <div style={{fontSize:12,fontWeight:600,color:"var(--text3)",margin:"14px 0 8px",textTransform:"uppercase",letterSpacing:".05em"}}>📸 Φωτογραφίες</div>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,flexWrap:"wrap",margin:"14px 0 8px"}}>
+        <div style={{fontSize:12,fontWeight:600,color:"var(--text3)",textTransform:"uppercase",letterSpacing:".05em"}}>📸 Φωτογραφίες</div>
+        {allowDownload && list.length>1 && <SaveMediaButton items={list} urls={urls}/>}
+      </div>
       <div className="media-grid" onContextMenu={e=>e.preventDefault()} style={{WebkitUserSelect:"none",userSelect:"none"}}>
         {list.map((m,i)=><SecureMedia key={(m.path||m.url||"")+i} m={m} url={m.path?urls[m.path]:m.url} onOpen={()=>setLb(i)} label={label}/>)}
       </div>
-      {lb>=0 && <Lightbox items={list} index={lb} urls={urls} onClose={()=>setLb(-1)} onIndex={setLb}/>}
+      {allowDownload && <div style={{fontSize:11.5,color:"var(--text3)",marginTop:8}}>Πατήστε μια φωτογραφία ή ένα βίντεο για να το ανοίξετε και να το αποθηκεύσετε στο κινητό σας.</div>}
+      {lb>=0 && <Lightbox items={list} index={lb} urls={urls} onClose={()=>setLb(-1)} onIndex={setLb} allowDownload={allowDownload}/>}
     </div>
   );
 }
@@ -4204,14 +4401,14 @@ function ParentPortal({user, kids}) {
                       ΙΔΙΩΤΙΚΗ ΠΡΟΒΟΛΗ ΜΟΝΟ — GDPR / Ν. 4624/2019
                     </div>
                     <div style={{fontSize:11,color:"#78350F",lineHeight:1.7}}>
-                      Οι φωτογραφίες αυτές προορίζονται <strong>αποκλειστικά για ιδιωτική χρήση</strong> του δικαιούχου γονέα.
-                      Απαγορεύεται ρητά κάθε μορφή αναπαραγωγής, κοινοποίησης, δημοσίευσης ή ανάρτησης σε μέσα κοινωνικής δικτύωσης
-                      ή οποιοδήποτε άλλο μέσο χωρίς έγγραφη άδεια της Ονειροχώρας.
+                      Μπορείτε να αποθηκεύσετε τις φωτογραφίες και τα βίντεο στο κινητό σας <strong>αποκλειστικά για ιδιωτική χρήση</strong>.
+                      Απαγορεύεται ρητά κάθε μορφή κοινοποίησης, δημοσίευσης ή ανάρτησης σε μέσα κοινωνικής δικτύωσης
+                      ή οποιοδήποτε άλλο μέσο χωρίς έγγραφη άδεια της Ονειροχώρας, καθώς εικονίζονται και άλλα παιδιά.
                       Η παραβίαση αποτελεί παράβαση της νομοθεσίας περί προστασίας προσωπικών δεδομένων.
                     </div>
                   </div>
                 </div>
-                <ReportMedia media={rep.media} label="🔒 Μόνο ιδιωτική προβολή"/>
+                <ReportMedia media={rep.media} label="📥 Πατήστε για αποθήκευση" allowDownload/>
                 <div style={{fontSize:10,color:"var(--text3)",marginTop:8,textAlign:"center",fontStyle:"italic"}}>
                   Βάσει GDPR · Ν. 4624/2019 · Προστασία Προσωπικών Δεδομένων Ανηλίκων
                 </div>
@@ -5635,9 +5832,18 @@ export default function App() {
 
   const dismissPush = (id) => setPushNotifs(p=>p.filter(x=>x.id!==id));
 
-  // Notify admin/teachers when a new parent→teacher message arrives
+  // Ήχος + ειδοποίηση μέσα στην εφαρμογή για κάθε νέο μήνυμα (προσωπικό ← γονείς, γονείς ← προσωπικό)
   useEffect(()=>{
     if(!user) return;
+    if(!DEMO) syncPushIfGranted();      // αυτή η συσκευή δέχεται ειδοποιήσεις για τον χρήστη που μπήκε
+    if(user.role==="parent"){
+      return PT_MESSAGES.subscribe((evt)=>{
+        if(!evt || evt.type!=="new" || !evt.msg || evt.msg.from_role==="parent") return;
+        const m = evt.msg;
+        addPush("✉️","#E8F4E8",`Νέο μήνυμα από ${m.from_name||"την Ονειροχώρα"}`, (m.text||"").slice(0,60)+((m.text||"").length>60?"...":""));
+        playNotifSound();
+      });
+    }
     if(!(user.role==="admin"||user.role==="secretary"||user.role==="teacher")) return;
     let initial = true;
     const unsub = PT_MESSAGES.subscribe((evt)=>{
@@ -5657,9 +5863,10 @@ export default function App() {
   },[user]);
 
   const logout = async () => {
-    URL_CACHE.clear();
+    URL_CACHE.clear(); FILE_CACHE.clear();
     if(sb){
       if(dirty.current || flushing.current){ try { await runFlush(); } catch {} }
+      await dropPushOnLogout();
       try { await sb.auth.signOut(); } catch {}
       resetSession();
     } else { setUser(null); setPage("dashboard"); }
@@ -5691,7 +5898,20 @@ export default function App() {
             <button className="sb-logout" style={{width:"auto",padding:"8px 16px",background:"#fff",color:"var(--text2)",border:"1px solid var(--beige3)"}} onClick={logout}><Ico n="logout" s={16}/>Έξοδος</button>
           </div>
         </div>
-        <div className="parent-content"><ParentPortal user={user} kids={kids}/></div>
+        <div className="notif-center">
+          {pushNotifs.map(n=>(
+            <div key={n.id} className="push-notif">
+              <div className="push-icon" style={{background:n.bg}}>{n.icon}</div>
+              <div style={{flex:1,minWidth:0}}>
+                <div className="push-title">{n.title}</div>
+                <div className="push-body">{n.body}</div>
+                <div className="push-time">{n.time}</div>
+              </div>
+              <button className="push-close" onClick={()=>dismissPush(n.id)}>✕</button>
+            </div>
+          ))}
+        </div>
+        <div className="parent-content"><div style={{maxWidth:680,margin:"0 auto"}}><PushBanner/></div><ParentPortal user={user} kids={kids}/></div>
         {showPw && <ChangePassword user={user} onClose={()=>setShowPw(false)}/>}
       </div>
     </>
@@ -5848,6 +6068,7 @@ export default function App() {
             ))}
           </div>
           <div className="content">
+            <PushBanner/>
             {page==="dashboard"   && <Dashboard   user={user} kids={kids} setPage={setPage}/>}
             {page==="mitroo"      && <Paidia      user={user} kids={kids} setKids={setKids} onDeleteKid={onDeleteKid} onCreateParent={DEMO ? (async()=>{}) : (d=>sbAdmin("create",{ ...d, child_ids:[d.child_id], role:"parent", initials:(d.name||"?").split(" ").map(w=>w[0]).join("").slice(0,2).toUpperCase() }))}/>}
             {page==="parousies"   && <Parousies   user={user} kids={kids} setKids={setKids}/>}
